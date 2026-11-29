@@ -413,7 +413,7 @@ impl MenuBarPanel {
                     .rounded_full()
                     .border_1()
                     .border_color(p.border)
-                    .bg(p.tiles)
+                    .bg(p.surface)
                     .when_some(headline.as_ref(), |this, _| {
                         this.child(
                             Icon::new(IconName::ChartPie)
@@ -495,7 +495,7 @@ impl MenuBarPanel {
                             .rounded_xl()
                             .border_1()
                             .border_color(p.border)
-                            .bg(p.tiles)
+                            .bg(p.surface)
                             .child(
                                 div()
                                     .truncate()
@@ -552,7 +552,7 @@ impl MenuBarPanel {
                     .rounded_xl()
                     .border_1()
                     .border_color(p.border)
-                    .bg(p.tiles)
+                    .bg(p.surface)
                     .p_4()
                     .text_sm()
                     .text_color(p.muted_foreground)
@@ -668,7 +668,7 @@ impl MenuBarPanel {
             .rounded_xl()
             .border_1()
             .border_color(p.border)
-            .bg(p.tiles)
+            .bg(p.surface)
             .px(px(PANEL_CARD_PADDING_X))
             .py(px(12.0))
             .gap(px(10.0))
@@ -791,7 +791,7 @@ impl MenuBarPanel {
             .rounded_xl()
             .border_1()
             .border_color(p.border)
-            .bg(p.tiles)
+            .bg(p.surface)
             .px(px(PANEL_CARD_PADDING_X))
             .py(px(12.0))
             .gap(px(10.0))
@@ -1013,7 +1013,7 @@ impl MenuBarPanel {
             .rounded_xl()
             .border_1()
             .border_color(p.border)
-            .bg(p.tiles)
+            .bg(p.surface)
             .px(px(PANEL_CARD_PADDING_X))
             .py(px(12.0))
             .gap(px(10.0))
@@ -1045,7 +1045,7 @@ impl MenuBarPanel {
                                     .text_xs()
                                     .cursor_pointer()
                                     .when(range == selected, |this| {
-                                        this.bg(p.tiles)
+                                        this.bg(p.surface)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
                                     })
@@ -1076,7 +1076,7 @@ impl MenuBarPanel {
             .py(px(10.0))
             .border_t_1()
             .border_color(p.border)
-            .bg(p.tiles)
+            .bg(p.surface)
             .child(
                 Button::new("panel-open")
                     .ghost()
@@ -1103,10 +1103,7 @@ impl MenuBarPanel {
 
 /// A smooth curve through `points` (quadratic segments through midpoints),
 /// closed along `baseline` when given so it can be filled.
-fn trend_path(
-    points: &[Point<Pixels>],
-    baseline: Option<Pixels>,
-) -> anyhow::Result<gpui::Path<Pixels>> {
+fn trend_path(points: &[Point<Pixels>], baseline: Option<Pixels>) -> anyhow::Result<gpui::Path> {
     let Some(first) = points.first().copied() else {
         return gpui::PathBuilder::fill().build();
     };

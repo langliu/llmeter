@@ -235,7 +235,7 @@ fn provider_filter(
                 .max_h(px(320.0))
                 .id("session-provider-menu")
                 .overflow_y_scroll()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .rounded_lg()
                 .border_1()
                 .border_color(p.border)
@@ -355,7 +355,7 @@ fn project_filter(
                 // Keep wheel events inside the nested project picker. The session list is
                 // another scroll container underneath the popover and would otherwise also
                 // receive the bubbled event.
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .rounded_lg()
                 .border_1()
                 .border_color(p.border)
@@ -1217,7 +1217,7 @@ fn thinking_detail(
                         .max_h(px(THINKING_MAX_HEIGHT))
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .px_3()
                         .py_1()
                         .text_sm()

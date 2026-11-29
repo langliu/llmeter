@@ -6,9 +6,9 @@ use gpui::{
     Subscription, Window, div, point, px, size,
 };
 use gpui_component::{
-    Root, VirtualListScrollHandle, WindowExt,
+    VirtualListScrollHandle, WindowExt,
     calendar::Date,
-    date_picker::{DatePickerEvent, DatePickerState},
+    date_picker::{DatePickerEvent, DatePickerState, DateTime as PickerDateTime},
     input::{InputEvent, InputState},
     notification::Notification,
     theme::{Theme as UiTheme, ThemeMode},
@@ -342,15 +342,25 @@ impl LLMeterView {
         };
         let overview_date_range = cx.new(|cx| {
             let mut picker = DatePickerState::range(window, cx).date_format("%Y-%m-%d");
-            picker.set_date(overview_custom_range, window, cx);
+            let (start, end) = overview_custom_range;
+            picker.set_date(
+                Date::Range(Some(civil_date(start)), Some(civil_date(end))),
+                window,
+                cx,
+            );
             picker
         });
         let _overview_date_subscription =
             cx.subscribe(&overview_date_range, |this, _, event, cx| {
-                let DatePickerEvent::Change(Date::Range(Some(start), Some(end))) = event else {
+                let DatePickerEvent::Change(PickerDateTime::Range(Some(start), Some(end))) = event
+                else {
                     return;
                 };
-                this.set_overview_custom_range(*start, *end, cx);
+                this.set_overview_custom_range(
+                    naive_date(start.date()),
+                    naive_date(end.date()),
+                    cx,
+                );
             });
         let session_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t!("sessions.search_placeholder").to_string())
@@ -1451,20 +1461,30 @@ pub(crate) fn session_key(session: &SessionSummary) -> String {
     )
 }
 
+/// Convert a chrono date to the jiff civil date the date picker uses.
+///
+/// Ranges always start from today or from the picker itself, so the year is
+/// within the range `Date::constant` accepts.
+fn civil_date(date: NaiveDate) -> jiff::civil::Date {
+    jiff::civil::Date::constant(date.year() as i16, date.month() as i8, date.day() as i8)
+}
+
+fn naive_date(date: jiff::civil::Date) -> NaiveDate {
+    NaiveDate::from_ymd_opt(
+        i32::from(date.year()),
+        date.month() as u32,
+        date.day() as u32,
+    )
+    .expect("jiff civil dates are valid proleptic Gregorian dates")
+}
+
 impl Render for LLMeterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         self.flush_alert_toasts(window, cx);
-        let sheet_layer = Root::render_sheet_layer(window, cx);
-        let dialog_layer = Root::render_dialog_layer(window, cx);
-        let notification_layer = Root::render_notification_layer(window, cx);
 
-        div()
-            .relative()
-            .size_full()
-            .child(dashboard(self, cx))
-            .children(sheet_layer)
-            .children(dialog_layer)
-            .children(notification_layer)
+        // Sheets, dialogs and notifications are Root plugins that overlay the
+        // window themselves, so the view only renders its own surface.
+        div().relative().size_full().child(dashboard(self, cx))
     }
 }
 
@@ -1481,7 +1501,7 @@ mod tests {
     use crate::views::sessions::SessionProviderFilter;
     use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
     use gpui::{
-        AppContext, Context, Entity, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext,
+        AppContext, Context, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
         TouchPhase, point, px,
     };
     use gpui_component::{ActiveTheme, Root, WindowExt};
@@ -1494,11 +1514,12 @@ mod tests {
         delta: gpui::Point<gpui::Pixels>,
         cx: &mut gpui::VisualTestContext,
     ) {
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: view_position,
             delta: ScrollDelta::Pixels(delta),
             modifiers: Default::default(),
             touch_phase: TouchPhase::Moved,
+            source: Default::default(),
         });
     }
 

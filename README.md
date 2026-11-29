@@ -167,13 +167,11 @@ open target/release/bundle/osx/LLMeter.app
 
 `Cargo.lock` is committed and releases build with `--locked`, so a build uses
 exactly the locked versions. Update a single dependency with
-`cargo update -p <crate>` (or `cargo upgrade` from `cargo-edit`); never run a
-blanket `cargo update`, which fails on the git-based GPUI tree. GPUI and
-gpui-component track moving git branches: upgrade both together in one change,
-because a newer upstream gpui-component requires a matching GPUI revision.
-Do not add `rev` pins to the workspace git dependencies; gpui-component's
-manifest resolves the same repositories without a rev, and a pin produces
-duplicate crates.
+`cargo update -p <crate>` (or `cargo upgrade` from `cargo-edit`) rather than a
+blanket `cargo update`. GPUI is consumed through the `gpui-pre-*` crates on
+crates.io; gpui-component pins the exact snapshot it was built against, so the
+workspace uses the same exact `=0.x.y` requirements for `gpui` and
+`gpui_platform` and upgrades them together with `gpui-component`.
 
 The notify subcommand is intentionally lightweight: it writes a local signal
 and exits. The running app performs the actual incremental parse.
@@ -209,8 +207,9 @@ cargo test --workspace
 
 ## Current implementation decisions
 
-- GPUI is pinned to the Zed git workspace crates (`gpui` / `gpui_platform`)
-  with `runtime_shaders`, so building does not require the legacy xcrun Metal
+- GPUI comes from the published `gpui-pre` / `gpui-pre-platform` crates on
+  crates.io, pinned to the exact snapshot gpui-component was built against,
+  with `runtime_shaders` so building does not require the legacy xcrun Metal
   shader toolchain at compile time.
 - The first version is a single process. The collector/event boundary leaves
   room for a future daemon and IPC split.

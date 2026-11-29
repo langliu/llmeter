@@ -119,7 +119,7 @@ pub fn dashboard(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl Into
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .on_scroll_wheel(cx.listener(|view, _, _, cx| {
+                    .on_scroll(cx.listener(|view, _, _, cx| {
                         view.heatmap
                             .update(cx, |heatmap, cx| heatmap.clear_hover(cx));
                     }))
@@ -584,7 +584,7 @@ fn surface_card(p: Palette) -> gpui::Div {
         .flex_col()
         .p_4()
         .rounded_lg()
-        .bg(p.tiles)
+        .bg(p.surface)
         .border_1()
         .border_color(p.border)
 }
@@ -639,7 +639,7 @@ fn share_card(
         } else {
             p.border.opacity(0.7)
         })
-        .bg(if selected { p.accent } else { p.tiles })
+        .bg(if selected { p.accent } else { p.surface })
         .px_3()
         .py_3()
         .cursor_pointer()
@@ -1022,7 +1022,7 @@ fn sidebar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(p.tiles)
+                        .text_color(p.surface)
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .child("L"),
@@ -1285,7 +1285,7 @@ fn panel(title: String, content: impl IntoElement, p: Palette) -> impl IntoEleme
         .min_w(px(0.0))
         .p_4()
         .rounded_lg()
-        .bg(p.tiles)
+        .bg(p.surface)
         .border_1()
         .border_color(p.border)
         .child(
@@ -1962,7 +1962,7 @@ fn heatmap(view: &LLMeterView, p: Palette, cx: &mut Context<LLMeterView>) -> gpu
         .w_full()
         .p_4()
         .rounded_lg()
-        .bg(p.tiles)
+        .bg(p.surface)
         .border_1()
         .border_color(p.border)
         .child(

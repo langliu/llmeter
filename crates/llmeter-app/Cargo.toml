@@ -24,7 +24,8 @@ chrono.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true
-gpui-component-assets.workspace = true
+gpui-kit-assets.workspace = true
+jiff.workspace = true
 llmeter-collector = { path = "../llmeter-collector" }
 llmeter-core = { path = "../llmeter-core" }
 llmeter-storage = { path = "../llmeter-storage" }

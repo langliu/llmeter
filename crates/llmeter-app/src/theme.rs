@@ -46,26 +46,27 @@ fn config(dark: bool) -> ThemeConfig {
             colors
         }};
     }
-    ThemeConfig {
-        name: if dark {
-            "LLMeter Dark"
-        } else {
-            "LLMeter Light"
-        }
-        .into(),
-        mode: if dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        },
-        font_size: Some(14.0),
-        radius: Some(6),
-        radius_lg: Some(10),
-        shadow: Some(false),
-        colors: colors! {
+    // Both config structs are `#[non_exhaustive]`, so start from the default
+    // and assign the public fields instead of using a struct expression.
+    let mut config = ThemeConfig::default();
+    config.name = if dark {
+        "LLMeter Dark"
+    } else {
+        "LLMeter Light"
+    }
+    .into();
+    config.mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    config.font_size = Some(14.0);
+    config.radius = Some(6);
+    config.radius_lg = Some(10);
+    config.shadow = Some(false);
+    config.colors = colors! {
             background: color(background),
             foreground: color(foreground),
-            tiles: color(surface),
             popover: color(surface),
             popover_foreground: color(foreground),
             muted: color(muted),
@@ -127,11 +128,9 @@ fn config(dark: bool) -> ThemeConfig {
             switch: color("#7160D5"),
             scrollbar_thumb: color(border),
             scrollbar_thumb_hover: color(secondary),
-        },
-        ..Default::default()
-    }
+    };
+    config
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,8 +159,7 @@ mod tests {
             let mut theme = Theme::default();
             theme.apply_config(&Rc::new(config(dark)));
             assert_eq!(theme.is_dark(), dark);
-            assert_eq!(theme.tiles, theme.popover);
-            for surface in [theme.background, theme.tiles, theme.sidebar] {
+            for surface in [theme.background, theme.popover, theme.sidebar] {
                 for text in [
                     theme.foreground,
                     theme.muted_foreground,

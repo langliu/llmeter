@@ -73,12 +73,12 @@ impl AssetSource for Assets {
         };
         match asset {
             Some(asset) => Ok(Some(Cow::Borrowed(asset))),
-            None => AssetSource::load(&gpui_component_assets::Assets, path),
+            None => AssetSource::load(&gpui_kit_assets::Assets, path),
         }
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut assets = AssetSource::list(&gpui_component_assets::Assets, path)?;
+        let mut assets = AssetSource::list(&gpui_kit_assets::Assets, path)?;
         assets.extend(
             PROVIDER_ASSETS
                 .iter()

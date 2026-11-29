@@ -116,7 +116,7 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
                             .rounded_lg()
                             .border_1()
                             .border_color(p.border)
-                            .bg(p.tiles)
+                            .bg(p.surface)
                             .p_4()
                             .text_sm()
                             .text_color(p.muted_foreground)
@@ -208,7 +208,7 @@ fn provider_card(
         .rounded_lg()
         .border_1()
         .border_color(p.border)
-        .bg(p.tiles)
+        .bg(p.surface)
         .when(has_windows, |this| this.p_5())
         .when(!has_windows, |this| this.p_4())
         .child(

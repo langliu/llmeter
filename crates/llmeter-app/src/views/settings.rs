@@ -145,7 +145,7 @@ fn card(p: Palette) -> gpui::Div {
         .rounded_lg()
         .border_1()
         .border_color(p.border)
-        .bg(p.tiles)
+        .bg(p.surface)
         .px_6()
         .pb_3()
         .pt_5()
