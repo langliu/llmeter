@@ -28,6 +28,56 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Verify Homebrew Tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        # The tap is public, so cloning succeeds with any token and only the
+        # push reveals a bad one. Check the credential before the ~15 minute
+        # build so a revoked token fails fast with the actual reason instead
+        # of a bare git exit code 128.
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set. The Homebrew tap will not be updated."
+            exit 0
+          fi
+          case "$HOMEBREW_TAP_TOKEN" in
+            *[[:space:]]* | *'"'* | *"'"*)
+              echo "::error::HOMEBREW_TAP_TOKEN contains whitespace or quotes. Re-create the secret with the bare token."
+              exit 1
+              ;;
+          esac
+
+          TAP_JSON="${RUNNER_TEMP}/homebrew-tap.json"
+          TAP_STATUS=$(curl -sS -o "$TAP_JSON" -w '%{http_code}' \
+            --max-time 30 --retry 3 \
+            -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/langliu/homebrew-tap) || TAP_STATUS=000
+          case "$TAP_STATUS" in
+            200) ;;
+            401)
+              echo "::error::HOMEBREW_TAP_TOKEN is invalid or expired (GitHub returned 401). Create a new token with Contents: Read and write access to langliu/homebrew-tap, then update the secret."
+              exit 1
+              ;;
+            403)
+              echo "::error::GitHub refused HOMEBREW_TAP_TOKEN for langliu/homebrew-tap (403): the token lacks access, needs SSO authorization, or the rate limit was hit."
+              exit 1
+              ;;
+            404)
+              echo "::error::HOMEBREW_TAP_TOKEN cannot see langliu/homebrew-tap (404). Grant the token access to that repository."
+              exit 1
+              ;;
+            *)
+              echo "::error::Could not verify HOMEBREW_TAP_TOKEN (GitHub returned HTTP ${TAP_STATUS})."
+              exit 1
+              ;;
+          esac
+          # Best effort only: for fine-grained tokens the API may not reflect
+          # the token's own Contents permission; the push itself decides.
+          if [ "$(jq -r '.permissions.push // false' "$TAP_JSON")" != "true" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN may not be able to push to langliu/homebrew-tap (needs Contents: Read and write). The push step will report if it fails."
+          fi
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -109,6 +159,7 @@ jobs:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
         run: |
+          # The token was verified before the build; an empty one skips the update.
           if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
             echo "::warning::HOMEBREW_TAP_TOKEN is not set. Skipping Homebrew Tap update."
             exit 0
@@ -159,6 +210,9 @@ jobs:
             echo "No changes in Cask formula."
           else
             git commit -m "chore(cask): update llmeter to v${VERSION}"
-            git push origin main
+            if ! git push origin main; then
+              echo "::error::Pushing to langliu/homebrew-tap failed. GitHub accepted the token, so check that it has Contents: Read and write permission and SSO authorization for that repository."
+              exit 1
+            fi
             echo "Successfully updated Homebrew Tap to v${VERSION}."
           fi
