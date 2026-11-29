@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use llmeter_core::ProviderDetection;
 use llmeter_storage::{
     DailyModelUsage, DailyUsage, DashboardQuery, ModelUsage, Overview, ProjectUsage, ProviderUsage,
-    RecentActivity, SessionLoad, SessionSummary, UsageRepository,
+    SessionLoad, SessionSummary, UsageRepository,
 };
 
 #[derive(Clone, Debug)]
@@ -18,7 +18,6 @@ pub struct UiSnapshot {
     pub providers: Vec<ProviderUsage>,
     pub models: Vec<ModelUsage>,
     pub projects: Vec<ProjectUsage>,
-    pub recent: Vec<RecentActivity>,
     pub sessions: Vec<SessionSummary>,
     pub session_count: u64,
     pub detections: Vec<ProviderDetection>,
@@ -65,7 +64,6 @@ impl UiSnapshot {
             providers: Vec::new(),
             models: Vec::new(),
             projects: Vec::new(),
-            recent: Vec::new(),
             sessions: Vec::new(),
             session_count: 0,
             detections: Vec::new(),
@@ -111,7 +109,6 @@ impl UiSnapshot {
             providers: data.providers,
             models: data.models,
             projects: data.projects,
-            recent: data.recent,
             session_count: data.session_count,
             sessions: data.sessions,
             detections: Vec::new(),

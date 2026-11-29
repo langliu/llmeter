@@ -8,13 +8,13 @@ use gpui::{
     canvas, deferred, div, fill, point, prelude::*, px, relative, rgb, size, svg,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Selectable, Sizable, TITLE_BAR_HEIGHT,
-    button::{Button, ButtonCustomVariant, ButtonGroup, ButtonVariants},
+    ActiveTheme, Icon, IconName, Selectable, TITLE_BAR_HEIGHT,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     date_picker::DatePicker,
     h_flex, v_flex,
 };
 use llmeter_core::{Provider, ProviderDetection, ProviderStatus};
-use llmeter_storage::{DailyModelUsage, ModelUsage, ProjectUsage, ProviderUsage, RecentActivity};
+use llmeter_storage::{DailyModelUsage, ModelUsage, ProjectUsage, ProviderUsage};
 use rust_i18n::t;
 
 use crate::{
@@ -76,17 +76,7 @@ pub fn dashboard(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl Into
     let p = Palette::from_app(cx);
 
     let content = match active_page {
-        DashboardPage::Overview => {
-            let mut activity_rows = div().flex().flex_col();
-            for activity in snapshot.recent.iter().take(6) {
-                activity_rows = activity_rows.child(activity_row(activity, p));
-            }
-            if snapshot.recent.is_empty() {
-                activity_rows =
-                    activity_rows.child(empty_state(t!("overview.waiting_logs").to_string(), p));
-            }
-            overview_page(view, snapshot, activity_rows, p, cx)
-        }
+        DashboardPage::Overview => overview_page(view, snapshot, p, cx),
         DashboardPage::Sessions => div()
             .size_full()
             .child(sessions_page(view, cx))
@@ -211,7 +201,6 @@ fn projects_page(view: &LLMeterView, snapshot: &UiSnapshot, p: Palette) -> gpui:
 fn overview_page(
     view: &LLMeterView,
     snapshot: &UiSnapshot,
-    activity_rows: impl IntoElement,
     p: Palette,
     cx: &mut Context<LLMeterView>,
 ) -> gpui::AnyElement {
@@ -223,48 +212,91 @@ fn overview_page(
         .map(|model| model.total_tokens)
         .sum::<u64>()
         .max(1);
-    let mut ranking = div().flex().flex_col();
-    for (index, model) in range.models.iter().take(3).enumerate() {
-        let percent = model.total_tokens as f64 / model_total as f64 * 100.0;
+    let mut ranking = v_flex().w_full().gap(px(10.0));
+    for (index, model) in range.models.iter().take(5).enumerate() {
+        let ratio = (model.total_tokens as f32 / model_total as f32).clamp(0.0, 1.0);
+        let percent = ratio as f64 * 100.0;
+        let is_top = index == 0;
         ranking = ranking.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .py_2()
+            v_flex()
+                .w_full()
+                .gap(px(5.0))
                 .child(
-                    div()
-                        .flex()
-                        .min_w(px(0.0))
+                    h_flex()
+                        .w_full()
                         .items_center()
+                        .justify_between()
                         .gap_2()
                         .child(
-                            div()
-                                .size_5()
-                                .rounded_full()
-                                .bg(p.muted)
-                                .flex()
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .child((index + 1).to_string()),
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(20.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if is_top { p.accent } else { p.muted })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_top { p.link } else { p.muted_foreground })
+                                        .child((index + 1).to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.foreground)
+                                        .child(model.model.clone()),
+                                ),
                         )
                         .child(
-                            div()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_sm()
-                                .child(model.model.clone()),
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted_foreground)
+                                        .child(format_tokens(model.total_tokens)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(42.0))
+                                        .text_right()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.foreground)
+                                        .child(format!("{percent:.1}%")),
+                                ),
                         ),
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .text_sm()
-                        .text_color(p.muted_foreground)
-                        .child(format!("{percent:.1}%")),
+                        .h(px(4.0))
+                        .w_full()
+                        .overflow_hidden()
+                        .rounded_full()
+                        .bg(p.muted)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(ratio))
+                                .rounded_full()
+                                .bg(if is_top {
+                                    p.link
+                                } else {
+                                    p.link.opacity(0.65)
+                                }),
+                        ),
                 ),
         );
     }
@@ -278,56 +310,85 @@ fn overview_page(
         .map(|session| session.started_at)
         .min()
         .map(|value| value.with_timezone(&Local).format("%Y-%m-%d").to_string())
+        .or_else(|| {
+            snapshot
+                .heatmap_daily
+                .iter()
+                .chain(range.daily.iter())
+                .filter(|day| day.total_tokens > 0)
+                .map(|day| day.day.as_str())
+                .min()
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "-".into());
     let active_days = snapshot
         .heatmap_daily
         .iter()
         .filter(|day| day.total_tokens > 0)
         .count();
-    let stats = surface_card(p).child(
-        div()
-            .flex()
-            .gap_2()
-            .child(stat_chip(
-                format_tokens(snapshot.today.total_tokens),
-                t!("overview.today").to_string(),
-                p,
-            ))
-            .child(stat_chip(
-                format_tokens(snapshot.seven_days.total_tokens),
-                t!("overview.days_7").to_string(),
-                p,
-            ))
-            .child(stat_chip(
-                format_tokens(snapshot.thirty_days.total_tokens),
-                t!("overview.days_30").to_string(),
-                p,
-            ))
-            .child(stat_chip(
-                format_tokens(snapshot.session_count),
-                t!("overview.conversations").to_string(),
-                p,
-            )),
-    );
+    let stats = h_flex()
+        .w_full()
+        .gap_3()
+        .child(stat_card(
+            t!("overview.today").to_string(),
+            format_tokens(snapshot.today.total_tokens),
+            view.format_cost(snapshot.today.estimated_cost_usd),
+            p,
+        ))
+        .child(stat_card(
+            t!("overview.days_7").to_string(),
+            format_tokens(snapshot.seven_days.total_tokens),
+            view.format_cost(snapshot.seven_days.estimated_cost_usd),
+            p,
+        ))
+        .child(stat_card(
+            t!("overview.days_30").to_string(),
+            format_tokens(snapshot.thirty_days.total_tokens),
+            view.format_cost(snapshot.thirty_days.estimated_cost_usd),
+            p,
+        ))
+        .child(stat_card(
+            t!("overview.conversations").to_string(),
+            format_tokens(snapshot.session_count),
+            t!("overview.active_days", days = active_days).to_string(),
+            p,
+        ));
     let model_ranking = surface_card(p)
+        .flex_1()
         .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(t!("overview.model_usage")),
+            h_flex()
+                .w_full()
+                .items_baseline()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(t!("overview.model_usage")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(t!("overview.model_count", count = range.models.len())),
+                ),
         )
         .child(div().pt_3().child(ranking))
+        .child(div().flex_1())
         .child(
             div()
-                .mt_3()
+                .mt_4()
                 .pt_3()
                 .border_t_1()
-                .border_color(p.border)
+                .border_color(p.border.opacity(0.75))
                 .flex()
                 .justify_between()
+                .gap_2()
                 .text_xs()
                 .text_color(p.muted_foreground)
-                .child(format!("{}  {}", t!("overview.started"), started))
+                .child(format!("{} {}", t!("overview.started"), started))
                 .child(t!("overview.active_days", days = active_days)),
         );
 
@@ -342,10 +403,10 @@ fn overview_page(
     for model in &range.models {
         *model_counts.entry(model.provider).or_default() += 1;
     }
-    let mut share_bar = div()
-        .flex()
-        .h(px(4.0))
+    let mut share_bar = h_flex()
+        .h(px(8.0))
         .w_full()
+        .gap(px(2.0))
         .overflow_hidden()
         .rounded_full()
         .bg(p.muted);
@@ -358,6 +419,7 @@ fn overview_page(
             div()
                 .h_full()
                 .w(relative(ratio))
+                .rounded_full()
                 .bg(provider_color(provider.provider, p)),
         );
     }
@@ -377,6 +439,7 @@ fn overview_page(
         } else {
             0.0
         },
+        range.overview.total_tokens,
         all_models.len(),
         None,
         p,
@@ -388,6 +451,7 @@ fn overview_page(
         provider_cards = provider_cards.child(share_card(
             provider.provider.display_name().to_string(),
             percent,
+            provider.total_tokens,
             model_counts.get(&provider.provider).copied().unwrap_or(0),
             Some(provider.provider),
             p,
@@ -438,49 +502,140 @@ fn overview_page(
             .map(|usage| provider_model_detail(usage, &range.models, view, p)),
     };
 
+    let breakdown_pills = h_flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(token_breakdown_pill(
+            t!("overview.input").to_string(),
+            format_tokens(range.overview.input_tokens),
+            p,
+        ))
+        .child(token_breakdown_pill(
+            t!("overview.output").to_string(),
+            format_tokens(range.overview.output_tokens),
+            p,
+        ))
+        .child(token_breakdown_pill(
+            t!("overview.cached").to_string(),
+            format_tokens(range.overview.cached_input_tokens),
+            p,
+        ));
+
     let hero = surface_card(p)
+        .p_5()
         .debug_selector(|| "overview-summary".into())
         .child(
             div()
                 .w_full()
                 .flex()
-                .flex_col()
-                .items_start()
-                .pt_1()
+                .flex_wrap()
+                .items_end()
+                .justify_between()
+                .gap_4()
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(t!("overview.token_total")),
+                    v_flex()
+                        .items_start()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.muted_foreground)
+                                .child(t!("overview.token_total")),
+                        )
+                        .child(
+                            div()
+                                .pt_1()
+                                .text_size(px(34.0))
+                                .line_height(px(40.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.foreground)
+                                .child(format_full_number(range.overview.total_tokens)),
+                        )
+                        .child(
+                            h_flex()
+                                .pt_2()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted_foreground)
+                                        .child(t!("overview.estimated_cost")),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.foreground)
+                                        .child(view.format_cost(range.overview.estimated_cost_usd)),
+                                ),
+                        ),
                 )
-                .child(
-                    div()
-                        .pt_2()
-                        .text_size(px(36.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format_full_number(range.overview.total_tokens)),
-                )
-                .child(
-                    div()
-                        .pt_2()
-                        .text_base()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.muted_foreground)
-                        .child(format!(
-                            "{}  {}",
-                            t!("overview.estimated_cost"),
-                            view.format_cost(range.overview.estimated_cost_usd)
-                        )),
-                ),
+                .child(breakdown_pills),
         )
-        .child(div().pt_6().child(share_bar))
-        .child(div().w_full().pt_5().child(provider_grid))
+        .child(div().pt_5().child(share_bar))
+        .child(div().w_full().pt_4().child(provider_grid))
         .when_some(provider_detail, |this, detail| this.child(detail));
+
+    let trend_peak = range
+        .daily
+        .iter()
+        .map(|day| day.total_tokens)
+        .max()
+        .unwrap_or(0);
+    let trend_card = surface_card(p)
+        .flex_1()
+        .min_w(px(0.0))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(
+                            t!(
+                                "overview.token_trend_period",
+                                period = view.overview_period.label()
+                            )
+                            .to_string(),
+                        ),
+                )
+                .when(trend_peak > 0, |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(p.border.opacity(0.75))
+                            .bg(p.background)
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(t!("overview.trend_peak", value = format_tokens(trend_peak))),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .pt_4()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .child(trend(&range.daily, view, p)),
+        );
 
     div()
         .flex()
         .flex_col()
-        .gap_5()
+        .gap_4()
         .px_6()
         .child(
             div()
@@ -493,36 +648,25 @@ fn overview_page(
                     t!("overview.subtitle").to_string(),
                     p,
                 ))
-                .child(overview_period_filter(view, cx)),
+                .child(overview_period_filter(view, p, cx)),
         )
         .child(stats)
         .child(
             div()
                 .flex()
-                .items_start()
-                .gap_5()
+                // Both columns share one height so the trend chart and model
+                // ranking align flush at the bottom without leaving a gap.
+                .items_stretch()
+                .gap_4()
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
                         .flex()
                         .flex_col()
-                        .gap_5()
+                        .gap_4()
                         .child(hero)
-                        .child(panel(
-                            t!(
-                                "overview.token_trend_period",
-                                period = view.overview_period.label()
-                            )
-                            .to_string(),
-                            trend(&range.daily, view, p),
-                            p,
-                        ))
-                        .child(panel(
-                            t!("overview.recent_activity").to_string(),
-                            activity_rows,
-                            p,
-                        )),
+                        .child(trend_card),
                 )
                 .child(
                     div()
@@ -530,7 +674,7 @@ fn overview_page(
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap_5()
+                        .gap_4()
                         .child(heatmap(view, p, cx))
                         .child(model_ranking),
                 ),
@@ -538,16 +682,48 @@ fn overview_page(
         .into_any_element()
 }
 
-fn overview_period_filter(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl IntoElement {
-    let mut group = ButtonGroup::new("overview-period-filter")
-        .compact()
-        .outline();
+fn overview_period_filter(
+    view: &LLMeterView,
+    p: Palette,
+    cx: &mut Context<LLMeterView>,
+) -> impl IntoElement {
+    let mut switcher = h_flex()
+        .id("overview-period-filter")
+        .debug_selector(|| "overview-period-switcher".into())
+        .h(px(32.0))
+        .items_center()
+        .p(px(3.0))
+        .gap(px(2.0))
+        .rounded_lg()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface);
     for (index, period) in OverviewPeriod::ALL.into_iter().enumerate() {
-        group = group.child(
-            Button::new(("overview-period", index))
-                .label(period.label())
-                .small()
-                .selected(view.overview_period == period),
+        let active = view.overview_period == period;
+        switcher = switcher.child(
+            div()
+                .id(("overview-period", index))
+                .h_full()
+                .flex()
+                .items_center()
+                .px(px(11.0))
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.bg(p.accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.link)
+                })
+                .when(!active, |this| {
+                    this.text_color(p.muted_foreground).hover(move |style| {
+                        style.bg(p.muted.opacity(0.65)).text_color(p.foreground)
+                    })
+                })
+                .child(period.label())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.set_overview_period(period, cx);
+                })),
         );
     }
 
@@ -555,25 +731,19 @@ fn overview_period_filter(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
         .flex()
         .flex_wrap()
         .items_center()
-        .justify_between()
+        .justify_end()
         .gap_2()
-        .child(
-            group.on_click(cx.listener(|view, clicks: &Vec<usize>, _, cx| {
-                if let Some(&index) = clicks.first()
-                    && let Some(period) = OverviewPeriod::ALL.get(index).copied()
-                {
-                    view.set_overview_period(period, cx);
-                }
-            })),
-        )
+        .child(switcher)
         .when(view.overview_period == OverviewPeriod::Custom, |this| {
             this.child(
-                div().w(px(224.0)).child(
-                    DatePicker::new(&view.overview_date_range)
-                        .small()
-                        .number_of_months(1)
-                        .placeholder(t!("overview.custom_range_placeholder").to_string()),
-                ),
+                div()
+                    .debug_selector(|| "overview-date-picker".into())
+                    .w(px(236.0))
+                    .child(
+                        DatePicker::new(&view.overview_date_range)
+                            .number_of_months(1)
+                            .placeholder(t!("overview.custom_range_placeholder").to_string()),
+                    ),
             )
         })
 }
@@ -583,25 +753,71 @@ fn surface_card(p: Palette) -> gpui::Div {
         .flex()
         .flex_col()
         .p_4()
-        .rounded_lg()
+        .rounded_xl()
         .bg(p.surface)
         .border_1()
         .border_color(p.border)
 }
 
-fn stat_chip(value: String, label: String, p: Palette) -> impl IntoElement {
-    div()
+fn stat_card(label: String, value: String, subtitle: String, p: Palette) -> impl IntoElement {
+    v_flex()
         .flex_1()
         .min_w(px(0.0))
-        .px_3()
-        .py_1()
-        .child(div().text_xs().text_color(p.muted_foreground).child(label))
+        .gap_1()
+        .px_4()
+        .py_3()
+        .rounded_xl()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
         .child(
             div()
-                .pt_2()
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .truncate()
                 .text_size(px(24.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(30.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.foreground)
                 .whitespace_nowrap()
+                .child(value),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child(subtitle),
+        )
+}
+
+fn token_breakdown_pill(label: String, value: String, p: Palette) -> impl IntoElement {
+    v_flex()
+        .min_w(px(76.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded_lg()
+        .border_1()
+        .border_color(p.border.opacity(0.75))
+        .bg(p.background)
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.foreground)
                 .child(value),
         )
 }
@@ -615,9 +831,11 @@ pub(crate) fn provider_card_columns(width: f32) -> u16 {
     ((width + GAP) / (MIN_COLUMN + GAP)).floor().clamp(1.0, 4.0) as u16
 }
 
+#[allow(clippy::too_many_arguments)]
 fn share_card(
     title: String,
     percent: f64,
+    tokens: u64,
     models: usize,
     provider: Option<Provider>,
     p: Palette,
@@ -626,8 +844,9 @@ fn share_card(
 ) -> impl IntoElement {
     let marker = match provider {
         Some(provider) => provider_logo(provider, 20.0),
-        None => all_models_icon(20.0, p.foreground),
+        None => all_models_icon(20.0, if selected { p.link } else { p.foreground }),
     };
+    let dot_color = provider.map(|provider| provider_color(provider, p));
     let provider_key = provider.map(Provider::as_str).unwrap_or("all");
     div()
         .id(format!("overview-provider-card-{provider_key}"))
@@ -635,15 +854,15 @@ fn share_card(
         .rounded_lg()
         .border_1()
         .border_color(if selected {
-            p.link.opacity(0.72)
+            p.link.opacity(0.8)
         } else {
-            p.border.opacity(0.7)
+            p.border.opacity(0.75)
         })
-        .bg(if selected { p.accent } else { p.surface })
+        .bg(if selected { p.accent } else { p.background })
         .px_3()
         .py_3()
         .cursor_pointer()
-        .hover(move |style| style.border_color(p.link.opacity(0.5)).bg(p.accent))
+        .hover(move |style| style.border_color(p.link.opacity(0.55)).bg(p.accent))
         .on_click(cx.listener(move |view, _, _, cx| {
             let filter = match provider {
                 Some(provider) => OverviewProviderFilter::Provider(provider),
@@ -652,21 +871,53 @@ fn share_card(
             view.set_overview_provider(filter, cx);
         }))
         .child(
-            div().flex().items_center().gap_2().child(marker).child(
-                div()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(title),
-            ),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .min_w(px(0.0))
+                        .items_center()
+                        .gap_2()
+                        .child(marker)
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.foreground)
+                                .child(title),
+                        ),
+                )
+                .when_some(dot_color, |this, color| {
+                    this.child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(color))
+                }),
         )
         .child(
-            div()
+            h_flex()
+                .w_full()
                 .pt_2()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format!("{percent:.2}%")),
+                .items_baseline()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if selected { p.link } else { p.foreground })
+                        .child(format!("{percent:.2}%")),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .child(format_tokens(tokens)),
+                ),
         )
         .child(
             div()
@@ -1375,55 +1626,6 @@ fn provider_row(provider: &ProviderUsage, view: &LLMeterView, p: Palette) -> imp
         )
 }
 
-fn activity_row(activity: &RecentActivity, p: Palette) -> impl IntoElement {
-    let model = activity
-        .model
-        .clone()
-        .unwrap_or_else(|| t!("overview.unknown_model").to_string());
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .py_3()
-        .border_b_1()
-        .border_color(p.border)
-        .child(
-            div()
-                .flex()
-                .min_w(px(0.0))
-                .items_center()
-                .gap_3()
-                .child(provider_logo(activity.provider, 24.0))
-                .child(
-                    div()
-                        .flex()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.foreground)
-                                .child(model),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .child(format!(
-                                    "{} · {}",
-                                    activity.provider.display_name(),
-                                    activity.timestamp.with_timezone(&Local).format("%H:%M")
-                                )),
-                        ),
-                ),
-        )
-        .child(token_pill(activity.total_tokens, p))
-}
-
 fn project_row(project: &ProjectUsage, view: &LLMeterView, p: Palette) -> impl IntoElement {
     div()
         .flex()
@@ -1944,36 +2146,46 @@ fn heatmap(view: &LLMeterView, p: Palette, cx: &mut Context<LLMeterView>) -> gpu
         heatmap_level_color(3, p),
         heatmap_level_color(4, p),
     ];
-    let mut legend = div()
-        .flex()
+    let mut legend = h_flex()
         .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .pt_3()
+        .gap(px(4.0))
         .text_xs()
         .text_color(p.muted_foreground)
         .child(t!("overview.heatmap_less"));
     for color in legend_colors {
-        legend = legend.child(div().size(px(16.0)).rounded_sm().bg(color));
+        legend = legend.child(div().size(px(10.0)).rounded_sm().bg(color));
     }
     legend = legend.child(t!("overview.heatmap_more"));
 
     div()
         .w_full()
         .p_4()
-        .rounded_lg()
+        .rounded_xl()
         .bg(p.surface)
         .border_1()
         .border_color(p.border)
         .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.foreground)
-                .child(t!("overview.heatmap")),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(t!("overview.heatmap")),
+                )
+                .child(legend),
         )
-        .child(div().pt_3().child(week_row).child(div().pt_2().child(grid)))
-        .child(legend)
+        .child(
+            v_flex()
+                .w_full()
+                .items_center()
+                .pt_3()
+                .child(v_flex().child(week_row).child(div().pt_2().child(grid))),
+        )
         .into_any_element()
 }
 
@@ -2017,13 +2229,29 @@ fn trend(
     let max = daily.iter().map(|day| day.total_tokens).max().unwrap_or(0);
     let scale_max = max.max(1);
     let mut chart = div()
+        .debug_selector(|| "trend-chart".into())
+        .relative()
         .flex()
         .items_end()
         .gap_1()
-        .h(px(128.0))
+        .flex_1()
+        .min_h(px(136.0))
         .w_full()
         .border_b_1()
-        .border_color(p.border);
+        .border_color(p.border)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .w_full()
+                        .h(relative(0.5))
+                        .border_t_1()
+                        .border_b_1()
+                        .border_color(p.border.opacity(0.35)),
+                ),
+        );
     for (index, day) in daily.iter().rev().take(30).rev().enumerate() {
         let ratio = (day.total_tokens as f32 / scale_max as f32).max(if day.total_tokens > 0 {
             0.04
@@ -2038,11 +2266,11 @@ fn trend(
                 .flex_1()
                 .min_w(px(4.0))
                 .max_w(px(28.0))
-                .h(px(ratio * 120.0))
+                .h(relative(ratio))
                 .min_h(px(2.0))
-                .rounded_sm()
+                .rounded_t_md()
                 .bg(if day.total_tokens > 0 {
-                    p.link.opacity(0.72)
+                    p.link.opacity(0.82)
                 } else {
                     p.muted
                 })
@@ -2052,6 +2280,15 @@ fn trend(
     }
     let first_day = daily.first().expect("daily is not empty");
     let last_day = daily.last().expect("daily is not empty");
+    let axis_right = if first_day.day == last_day.day {
+        let mut summary = format_tokens(first_day.total_tokens);
+        if let Some(cost) = first_day.estimated_cost_usd {
+            summary.push_str(&format!(" · {}", view.format_amount(cost)));
+        }
+        summary
+    } else {
+        last_day.day.clone()
+    };
     div()
         .size_full()
         .flex()
@@ -2065,8 +2302,7 @@ fn trend(
                 .text_xs()
                 .text_color(p.muted_foreground)
                 .child(first_day.day.clone())
-                .child(t!("overview.trend_peak", value = format_tokens(max)))
-                .child(last_day.day.clone()),
+                .child(axis_right),
         )
         .into_any_element()
 }

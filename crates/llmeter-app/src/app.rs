@@ -1447,7 +1447,6 @@ fn snapshot_data_equivalent(left: &UiSnapshot, right: &UiSnapshot) -> bool {
         && left.providers == right.providers
         && left.models == right.models
         && left.projects == right.projects
-        && left.recent == right.recent
         && left.session_count == right.session_count
         && left.detections == right.detections
 }
@@ -2114,6 +2113,7 @@ mod tests {
     #[gpui::test]
     fn overview_custom_period_renders_date_range_picker(cx: &mut TestAppContext) {
         let (view, cx) = setup_sessions_page(cx);
+        cx.simulate_resize(gpui::size(px(1180.0), px(760.0)));
         view.update(cx, |view, cx| {
             view.active_page = DashboardPage::Overview;
             view.set_overview_period(OverviewPeriod::Custom, cx);
@@ -2121,6 +2121,20 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
+        let switcher = cx
+            .debug_bounds("overview-period-switcher")
+            .expect("period switcher");
+        let picker = cx
+            .debug_bounds("overview-date-picker")
+            .expect("date picker");
+        assert_eq!(
+            switcher.size.height, picker.size.height,
+            "switcher {switcher:?} and picker {picker:?} should align in height"
+        );
+        assert_eq!(
+            switcher.origin.y, picker.origin.y,
+            "switcher {switcher:?} and picker {picker:?} should align vertically"
+        );
     }
 
     #[gpui::test]
@@ -2377,7 +2391,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn overview_single_day_trend_stays_compact_in_both_themes(cx: &mut TestAppContext) {
+    fn overview_single_day_trend_fills_the_chart_in_both_themes(cx: &mut TestAppContext) {
         let (view, cx) = setup_sessions_page(cx);
         cx.simulate_resize(gpui::size(px(980.0), px(640.0)));
         for preference in [super::ThemePreference::Light, super::ThemePreference::Dark] {
@@ -2395,9 +2409,19 @@ mod tests {
                     });
                     window.draw(cx).clear(cx);
                 });
+                let chart = cx.debug_bounds("trend-chart").expect("trend chart");
                 let bar = cx.debug_bounds("trend-bar-0").expect("single day bar");
                 assert!(bar.size.width > px(0.0) && bar.size.width <= px(28.0));
-                assert!(bar.size.height >= px(2.0) && bar.size.height <= px(120.0));
+                if tokens > 0 {
+                    // A lone day is the peak, so its bar spans the whole plot.
+                    assert!(
+                        bar.size.height >= chart.size.height - px(2.0)
+                            && bar.size.height <= chart.size.height,
+                        "bar {bar:?} chart {chart:?}"
+                    );
+                } else {
+                    assert!(bar.size.height >= px(2.0) && bar.size.height <= px(4.0));
+                }
                 let summary = cx.debug_bounds("overview-summary").expect("summary panel");
                 assert!(
                     summary.size.width >= px(300.0),

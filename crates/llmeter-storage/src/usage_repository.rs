@@ -246,7 +246,6 @@ pub struct DashboardSnapshot {
     pub providers: Vec<ProviderUsage>,
     pub models: Vec<ModelUsage>,
     pub projects: Vec<ProjectUsage>,
-    pub recent: Vec<RecentActivity>,
     pub sessions: Vec<SessionSummary>,
     pub session_count: u64,
 }
@@ -305,7 +304,6 @@ impl UsageRepository {
                 providers: query_provider_usage(connection, query.thirty_start, query.now_end)?,
                 models: query_model_usage(connection, query.thirty_start, query.now_end)?,
                 projects: query_project_usage(connection, query.thirty_start, query.now_end)?,
-                recent: query_recent_activity(connection, 8)?,
                 sessions: Vec::new(),
                 session_count: 0,
             })
