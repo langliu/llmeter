@@ -9,7 +9,8 @@ use rusqlite::{Connection, OpenFlags};
 use super::{ParsedUsage, ProviderAdapter, data_status, home_dir, project_name};
 use crate::sqlite::table_has_columns;
 
-const ANTIGRAVITY_PARSER_VERSION: u32 = 1;
+// Version 2 scopes event ids to the conversation (see `parse_antigravity_sqlite`).
+const ANTIGRAVITY_PARSER_VERSION: u32 = 2;
 
 pub struct AntigravityAdapter {
     roots: Vec<PathBuf>,
@@ -361,7 +362,14 @@ pub(crate) fn parse_antigravity_sqlite(path: &Path) -> Result<Vec<ParsedUsage>> 
             session_id: session_id.clone(),
             project_name: project_name.clone(),
             project_path: project_path.clone(),
-            source_event_id: Some(format!("gen_metadata:{idx}")),
+            // `gen_metadata` idx restarts at 0 in every conversation while
+            // `usage_events` keeps `source_event_id` unique per provider, so
+            // the id has to carry the conversation as well. Without it, each
+            // sync of one conversation overwrote the previous one's rows.
+            source_event_id: Some(format!(
+                "{}:gen_metadata:{idx}",
+                session_id.as_deref().unwrap_or_default()
+            )),
             reported_cost_usd: None,
         });
     }
@@ -507,5 +515,98 @@ mod tests {
         Connection::open(&path).unwrap().execute_batch("").unwrap();
         assert!(parse_antigravity_sqlite(&path).unwrap().is_empty());
         let _ = std::fs::remove_file(path);
+    }
+
+    fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn varint_field(field: u32, value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_varint(&mut out, u64::from(field) << 3);
+        write_varint(&mut out, value);
+        out
+    }
+
+    fn bytes_field(field: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_varint(&mut out, u64::from(field) << 3 | 2);
+        write_varint(&mut out, data.len() as u64);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn gen_metadata_row(input: u64, output: u64) -> Vec<u8> {
+        let mut usage = varint_field(2, input);
+        usage.extend(varint_field(3, output));
+        let mut inner = bytes_field(19, b"gemini-4-neon");
+        inner.extend(bytes_field(4, &usage));
+        let mut pair = bytes_field(1, b"last_step_index");
+        pair.extend(bytes_field(2, b"7"));
+        inner.extend(bytes_field(20, &pair));
+        bytes_field(1, &inner)
+    }
+
+    fn write_conversation(path: &Path, rows: &[Vec<u8>]) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE steps (idx integer PRIMARY KEY, metadata blob, step_payload blob);
+                 CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+        for (idx, data) in rows.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![idx as i64, data, data.len() as i64],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn event_ids_are_scoped_to_the_conversation() {
+        // Every conversation numbers its `gen_metadata` rows from 0, and the
+        // storage layer keeps `source_event_id` unique per provider, so ids
+        // from different conversations must never collide.
+        let dir = std::env::temp_dir();
+        let first = dir.join(format!(
+            "llmeter-antigravity-first-{}.db",
+            std::process::id()
+        ));
+        let second = dir.join(format!(
+            "llmeter-antigravity-second-{}.db",
+            std::process::id()
+        ));
+        write_conversation(&first, &[gen_metadata_row(10, 1)]);
+        write_conversation(&second, &[gen_metadata_row(20, 2)]);
+
+        let mut usages = parse_antigravity_sqlite(&first)
+            .unwrap()
+            .into_iter()
+            .chain(parse_antigravity_sqlite(&second).unwrap());
+        let from_first = usages.next().unwrap();
+        let from_second = usages.next().unwrap();
+        let first_id = format!(
+            "{}:gen_metadata:0",
+            first.file_stem().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            from_first.source_event_id.as_deref(),
+            Some(first_id.as_str())
+        );
+        assert_ne!(from_first.source_event_id, from_second.source_event_id);
+        assert_eq!(from_second.counts.output_tokens, 2);
+        let _ = std::fs::remove_file(first);
+        let _ = std::fs::remove_file(second);
     }
 }
