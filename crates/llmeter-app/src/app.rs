@@ -2,27 +2,31 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Days, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use gpui::{
-    AppContext, ClipboardItem, Context, Entity, ParentElement, Render, Size, Styled, Subscription,
-    Window, div, point, px, size,
+    App, AppContext, ClipboardItem, Context, Entity, ParentElement, Render, Size, Styled,
+    Subscription, Window, div, point, px, size,
 };
 use gpui_component::{
     Root, VirtualListScrollHandle, WindowExt,
     calendar::Date,
     date_picker::{DatePickerEvent, DatePickerState},
     input::{InputEvent, InputState},
+    notification::Notification,
     theme::{Theme as UiTheme, ThemeMode},
 };
 use llmeter_collector::{
-    Collector, CollectorEvent, LimitCollector, load_session_transcript,
-    providers::TRAE_CN_USAGE_SETTING,
+    Collector, CollectorEvent, load_session_transcript, providers::TRAE_CN_USAGE_SETTING,
 };
-use llmeter_core::{LimitsSnapshot, Provider, ProviderLimits};
+use llmeter_core::{LimitsSnapshot, Provider};
 use llmeter_storage::{SessionLoad, SessionQuery, SessionSummary, UsageRepository};
 use rust_i18n::t;
 
 use crate::{
     currency::{self, CURRENCY_SETTING, DisplayCurrency},
     i18n::{self, LocalePreference},
+    limit_store::{
+        LIMIT_ALERTS_SETTING, LimitAlert, LimitStore, LimitStoreEvent, post_system_notification,
+    },
+    shell::{AppShellGlobal, MENU_BAR_SETTING, setting_flag},
     state::{OverviewRangeSnapshot, UiSnapshot, local_midnight},
     views::dashboard::{DashboardPage, HeatmapView, dashboard},
     views::palette::Palette,
@@ -194,34 +198,23 @@ struct SessionDerivedCache {
     projects: std::rc::Rc<Vec<String>>,
 }
 
-#[derive(Clone, Copy)]
-enum LimitRefresh {
-    All,
-    ConnectZcode,
-}
-
-enum LimitUpdate {
-    All(LimitsSnapshot),
-    Zcode(ProviderLimits),
-}
-
 pub struct LLMeterView {
     collector: Collector,
-    limit_collector: LimitCollector,
-    limit_sender: std::sync::mpsc::Sender<LimitUpdate>,
-    limit_receiver: std::sync::mpsc::Receiver<LimitUpdate>,
+    /// App-level limit state; the fields below mirror it for rendering.
+    limit_store: Entity<LimitStore>,
     snapshot_sender: std::sync::mpsc::Sender<SnapshotUpdate>,
     snapshot_receiver: std::sync::mpsc::Receiver<SnapshotUpdate>,
     overview_sender: std::sync::mpsc::Sender<OverviewRangeUpdate>,
     overview_receiver: std::sync::mpsc::Receiver<OverviewRangeUpdate>,
     sessions_sender: std::sync::mpsc::Sender<SessionsUpdate>,
     sessions_receiver: std::sync::mpsc::Receiver<SessionsUpdate>,
-    limit_refresh_started_at: Option<Instant>,
     star_receiver: std::sync::mpsc::Receiver<Option<u64>>,
     pub(crate) star_count: Option<u64>,
     pub(crate) theme_menu_open: bool,
     pub(crate) limits: LimitsSnapshot,
     pub(crate) limits_refreshing: bool,
+    pending_alert_toasts: Vec<LimitAlert>,
+    pub(crate) menu_bar_enabled: bool,
     pub(crate) snapshot: UiSnapshot,
     pub(crate) active_page: DashboardPage,
     pub(crate) session_provider: SessionProviderFilter,
@@ -264,15 +257,20 @@ pub struct LLMeterView {
     _search_subscription: Subscription,
     _overview_date_subscription: Subscription,
     _appearance_subscription: Subscription,
+    _limit_subscription: Subscription,
     refresh_task: Option<gpui::Task<()>>,
 }
 
 impl LLMeterView {
-    pub fn new(collector: Collector, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        collector: Collector,
+        limit_store: Entity<LimitStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let repository = UsageRepository::new(collector.engine().database().clone());
-        let limit_collector = LimitCollector::new(collector.engine().database().clone());
-        let limits = limit_collector.cached_snapshot();
-        let (limit_sender, limit_receiver) = std::sync::mpsc::channel();
+        let limits = limit_store.read(cx).snapshot().clone();
+        let menu_bar_enabled = setting_flag(repository.database(), MENU_BAR_SETTING);
         let (star_sender, star_receiver) = std::sync::mpsc::channel();
         let (snapshot_sender, snapshot_receiver) = std::sync::mpsc::channel();
         let (overview_sender, overview_receiver) = std::sync::mpsc::channel();
@@ -371,23 +369,31 @@ impl LLMeterView {
                 }
             });
         });
+        let _limit_subscription = cx.subscribe(&limit_store, |this, store, event, cx| {
+            let store = store.read(cx);
+            this.limits = store.snapshot().clone();
+            this.limits_refreshing = store.refreshing();
+            if let LimitStoreEvent::Alerts(alerts) = event {
+                this.pending_alert_toasts.extend(alerts.iter().cloned());
+            }
+            cx.notify();
+        });
         let mut view = Self {
             collector,
-            limit_collector,
-            limit_sender,
-            limit_receiver,
+            limit_store,
             snapshot_sender,
             snapshot_receiver,
             overview_sender,
             overview_receiver,
             sessions_sender,
             sessions_receiver,
-            limit_refresh_started_at: None,
             star_receiver,
             star_count: None,
             theme_menu_open: false,
             limits,
             limits_refreshing: false,
+            pending_alert_toasts: Vec::new(),
+            menu_bar_enabled,
             snapshot,
             active_page: DashboardPage::Overview,
             session_provider: SessionProviderFilter::All,
@@ -441,11 +447,13 @@ impl LLMeterView {
             _search_subscription,
             _overview_date_subscription,
             _appearance_subscription,
+            _limit_subscription,
             refresh_task: None,
         };
         view.apply_theme(window, cx);
         if !cfg!(test) {
-            view.collector.start_background();
+            // The collector background thread and the menu bar shell are
+            // process-wide; both are started once in `shell::init`.
             view.reload_snapshot(None);
         }
         let task = cx.spawn(async move |this, cx| {
@@ -562,9 +570,9 @@ impl LLMeterView {
             self.session_project_open = false;
             self.session_provider_open = false;
             self.theme_menu_open = false;
-            if page == DashboardPage::Limits {
-                self.start_limit_refresh(LimitRefresh::All);
-            }
+            self.limit_store.update(cx, |store, cx| {
+                store.set_page_visible(page == DashboardPage::Limits, cx)
+            });
             if page == DashboardPage::Sessions {
                 self.reload_filtered_sessions();
             }
@@ -929,15 +937,99 @@ impl LLMeterView {
     }
 
     pub(crate) fn refresh_limits(&mut self, cx: &mut Context<Self>) {
-        self.start_limit_refresh(LimitRefresh::All);
+        self.limit_store.update(cx, |store, cx| store.refresh(cx));
         cx.notify();
     }
 
     pub(crate) fn connect_zcode(&mut self, cx: &mut Context<Self>) {
-        self.start_limit_refresh(LimitRefresh::ConnectZcode);
+        self.limit_store
+            .update(cx, |store, cx| store.connect_zcode(cx));
         cx.notify();
     }
 
+    pub(crate) fn limit_alerts_enabled(&self, cx: &App) -> bool {
+        self.limit_store.read(cx).alerts_enabled()
+    }
+
+    /// Keeps the app in the menu bar after the last window closes.
+    pub(crate) fn set_menu_bar_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.menu_bar_enabled == enabled {
+            return;
+        }
+        if let Err(error) = self
+            .collector
+            .engine()
+            .database()
+            .set_setting(MENU_BAR_SETTING, if enabled { "true" } else { "false" })
+        {
+            self.snapshot
+                .warnings
+                .push(format!("failed to save menu bar preference: {error}"));
+            cx.notify();
+            return;
+        }
+        self.menu_bar_enabled = enabled;
+        self.limit_store.update(cx, |store, _| {
+            store.set_background_refresh(enabled || store.alerts_enabled())
+        });
+        if let Some(shell) = cx.try_global::<AppShellGlobal>() {
+            let shell = shell.0.clone();
+            shell.update(cx, |shell, cx| shell.set_menu_bar_enabled(enabled, cx));
+        }
+        cx.notify();
+    }
+
+    /// System notifications and in-app toasts when a limit window is nearly
+    /// used up, exhausted, or resets.
+    pub(crate) fn set_limit_alerts_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.limit_alerts_enabled(cx) == enabled {
+            return;
+        }
+        if let Err(error) = self
+            .collector
+            .engine()
+            .database()
+            .set_setting(LIMIT_ALERTS_SETTING, if enabled { "true" } else { "false" })
+        {
+            self.snapshot
+                .warnings
+                .push(format!("failed to save limit alert preference: {error}"));
+            cx.notify();
+            return;
+        }
+        self.limit_store.update(cx, |store, _| {
+            store.set_alerts_enabled(enabled);
+            store.set_background_refresh(enabled || self.menu_bar_enabled);
+        });
+        if enabled {
+            // Posting is what makes macOS ask for notification permission, so
+            // the prompt appears right after the user opts in.
+            post_system_notification(
+                "limit-alerts-enabled",
+                t!("alerts.enabled_title").to_string(),
+                t!("alerts.enabled_body").to_string(),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Pushes queued limit alerts as in-app toasts (system notifications are
+    /// posted by the store itself).
+    fn flush_alert_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_alert_toasts.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        for alert in self.pending_alert_toasts.drain(..) {
+            window.push_notification(
+                Notification::warning(alert.body(now)).title(alert.title()),
+                cx,
+            );
+        }
+    }
+
+    /// Mirrors today's usage and the limits into the menu bar dropdown.
     pub(crate) fn visible_session_indices(&self, cx: &gpui::App) -> std::rc::Rc<Vec<usize>> {
         let query = self.session_search.read(cx).value();
         let query = query.to_string();
@@ -1128,61 +1220,7 @@ impl LLMeterView {
                 changed = true;
             }
         }
-        while let Ok(update) = self.limit_receiver.try_recv() {
-            match update {
-                LimitUpdate::All(snapshot) => self.limits = snapshot,
-                LimitUpdate::Zcode(limits) => {
-                    if let Some(current) = self
-                        .limits
-                        .providers
-                        .iter_mut()
-                        .find(|item| item.provider == Provider::ZCode)
-                    {
-                        *current = limits;
-                    } else {
-                        self.limits.providers.push(limits);
-                    }
-                }
-            }
-            self.limits_refreshing = false;
-            changed = true;
-        }
-        if !cfg!(test)
-            && self.active_page == DashboardPage::Limits
-            && !self.limits_refreshing
-            && self
-                .limit_refresh_started_at
-                .is_none_or(|started| started.elapsed() >= Duration::from_secs(5 * 60))
-        {
-            self.start_limit_refresh(LimitRefresh::All);
-            changed = true;
-        }
         changed
-    }
-
-    fn start_limit_refresh(&mut self, refresh: LimitRefresh) {
-        if self.limits_refreshing {
-            return;
-        }
-        self.limits_refreshing = true;
-        if matches!(refresh, LimitRefresh::All) {
-            self.limit_refresh_started_at = Some(Instant::now());
-        }
-        let collector = self.limit_collector.clone();
-        let sender = self.limit_sender.clone();
-        if std::thread::Builder::new()
-            .name("llmeter-limit-refresh".into())
-            .spawn(move || {
-                let update = match refresh {
-                    LimitRefresh::All => LimitUpdate::All(collector.refresh()),
-                    LimitRefresh::ConnectZcode => LimitUpdate::Zcode(collector.connect_zcode()),
-                };
-                let _ = sender.send(update);
-            })
-            .is_err()
-        {
-            self.limits_refreshing = false;
-        }
     }
 
     fn reload_snapshot(&mut self, sync: Option<(chrono::DateTime<Utc>, Vec<String>)>) {
@@ -1414,6 +1452,7 @@ pub(crate) fn session_key(session: &SessionSummary) -> String {
 
 impl Render for LLMeterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        self.flush_alert_toasts(window, cx);
         let sheet_layer = Root::render_sheet_layer(window, cx);
         let dialog_layer = Root::render_dialog_layer(window, cx);
         let notification_layer = Root::render_notification_layer(window, cx);
@@ -1436,12 +1475,13 @@ mod tests {
         CURRENCY_SETTING, DisplayCurrency, LLMeterView, LocalePreference, OverviewPeriod,
         OverviewProviderFilter, SnapshotUpdate,
     };
+    use crate::limit_store::LimitStore;
     use crate::views::dashboard::DashboardPage;
     use crate::views::sessions::SessionProviderFilter;
     use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
     use gpui::{
-        AppContext, Entity, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
-        point, px,
+        AppContext, Context, Entity, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext,
+        TouchPhase, point, px,
     };
     use gpui_component::{ActiveTheme, Root, WindowExt};
     use llmeter_collector::Collector;
@@ -1480,13 +1520,28 @@ mod tests {
             .collect()
     }
 
+    /// The view needs the app-level limit store; tests build one per view.
+    fn test_limit_store(
+        collector: &Collector,
+        cx: &mut Context<LLMeterView>,
+    ) -> Entity<LimitStore> {
+        cx.new(|cx| LimitStore::new(collector.engine().database().clone(), cx))
+    }
+
     fn setup_sessions_page(
         cx: &mut TestAppContext,
     ) -> (gpui::Entity<LLMeterView>, &mut gpui::VisualTestContext) {
         let database = Database::open_in_memory().expect("in-memory database");
         let collector = Collector::new(database);
         cx.update(gpui_component::init);
-        let (view, cx) = cx.add_window_view(|window, cx| LLMeterView::new(collector, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            LLMeterView::new(
+                collector.clone(),
+                test_limit_store(&collector, cx),
+                window,
+                cx,
+            )
+        });
         view.update(cx, |view, _| {
             view.snapshot.sessions = fake_sessions(60);
             view.active_page = DashboardPage::Sessions;
@@ -1547,7 +1602,14 @@ mod tests {
         let (root, cx) = cx.add_window_view({
             let view_slot = view_slot.clone();
             move |window, cx| {
-                let view = cx.new(|cx| LLMeterView::new(collector.clone(), window, cx));
+                let view = cx.new(|cx| {
+                    LLMeterView::new(
+                        collector.clone(),
+                        test_limit_store(&collector, cx),
+                        window,
+                        cx,
+                    )
+                });
                 view.update(cx, |view, _| {
                     view.snapshot.sessions = fake_sessions(1);
                     view.active_page = DashboardPage::Sessions;
@@ -1606,7 +1668,14 @@ mod tests {
         let database = Database::open_in_memory().expect("in-memory database");
         let collector = Collector::new(database);
         cx.update(gpui_component::init);
-        let (view, cx) = cx.add_window_view(|window, cx| LLMeterView::new(collector, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            LLMeterView::new(
+                collector.clone(),
+                test_limit_store(&collector, cx),
+                window,
+                cx,
+            )
+        });
 
         view.update(cx, |view, _| {
             assert!(view.session_providers().is_empty());
@@ -1622,7 +1691,14 @@ mod tests {
         let database = Database::open_in_memory().expect("in-memory database");
         let collector = Collector::new(database.clone());
         cx.update(gpui_component::init);
-        let (view, cx) = cx.add_window_view(|window, cx| LLMeterView::new(collector, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            LLMeterView::new(
+                collector.clone(),
+                test_limit_store(&collector, cx),
+                window,
+                cx,
+            )
+        });
 
         // Default preference is System; the test platform reports a light appearance.
         cx.update(|_, cx| assert!(!cx.theme().is_dark()));
@@ -1659,8 +1735,14 @@ mod tests {
 
         // A new view over the same database restores the stored preference.
         let collector = Collector::new(database.clone());
-        let (restored, _cx) =
-            cx.add_window_view(|window, cx| LLMeterView::new(collector, window, cx));
+        let (restored, _cx) = cx.add_window_view(|window, cx| {
+            LLMeterView::new(
+                collector.clone(),
+                test_limit_store(&collector, cx),
+                window,
+                cx,
+            )
+        });
         restored.read_with(cx, |view, _| {
             assert_eq!(view.theme_pref, super::ThemePreference::Light);
         });
@@ -1671,7 +1753,14 @@ mod tests {
         let database = Database::open_in_memory().expect("in-memory database");
         let collector = Collector::new(database.clone());
         cx.update(gpui_component::init);
-        let (view, cx) = cx.add_window_view(|window, cx| LLMeterView::new(collector, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            LLMeterView::new(
+                collector.clone(),
+                test_limit_store(&collector, cx),
+                window,
+                cx,
+            )
+        });
 
         view.update(cx, |view, _| {
             view.fx_rates = llmeter_collector::fx::ExchangeRates::default();
@@ -1695,8 +1784,14 @@ mod tests {
         );
 
         let collector = Collector::new(database.clone());
-        let (restored, cx) =
-            cx.add_window_view(|window, cx| LLMeterView::new(collector, window, cx));
+        let (restored, cx) = cx.add_window_view(|window, cx| {
+            LLMeterView::new(
+                collector.clone(),
+                test_limit_store(&collector, cx),
+                window,
+                cx,
+            )
+        });
         restored.update(cx, |view, _| {
             view.fx_rates = llmeter_collector::fx::ExchangeRates::default();
         });
@@ -2057,13 +2152,67 @@ mod tests {
             window.draw(cx).clear(cx);
         });
 
-        // Switch to the Data & Sync section and draw again.
+        // Switch to the General and Data & Sync sections and draw again.
+        for section in [
+            crate::views::settings::SettingsSection::General,
+            crate::views::settings::SettingsSection::Data,
+        ] {
+            view.update(cx, |view, cx| view.set_settings_section(section, cx));
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn general_switches_persist_and_reach_the_limit_store(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        let database = view.read_with(cx, |view, _| view.collector.engine().database().clone());
+
+        // Both switches default to on.
         view.update(cx, |view, cx| {
-            view.set_settings_section(crate::views::settings::SettingsSection::Data, cx);
+            assert!(view.menu_bar_enabled);
+            assert!(view.limit_alerts_enabled(cx));
+            view.set_menu_bar_enabled(false, cx);
+            view.set_limit_alerts_enabled(false, cx);
+            assert!(!view.menu_bar_enabled);
+            assert!(!view.limit_alerts_enabled(cx));
         });
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+        assert_eq!(
+            database
+                .get_setting(crate::shell::MENU_BAR_SETTING)
+                .unwrap()
+                .as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            database
+                .get_setting(crate::limit_store::LIMIT_ALERTS_SETTING)
+                .unwrap()
+                .as_deref(),
+            Some("false")
+        );
+
+        view.update(cx, |view, cx| {
+            view.set_limit_alerts_enabled(true, cx);
+            assert!(view.limit_alerts_enabled(cx));
+            view.set_menu_bar_enabled(true, cx);
+            assert!(view.menu_bar_enabled);
         });
+        assert_eq!(
+            database
+                .get_setting(crate::shell::MENU_BAR_SETTING)
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            database
+                .get_setting(crate::limit_store::LIMIT_ALERTS_SETTING)
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
     }
 
     #[gpui::test]

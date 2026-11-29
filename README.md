@@ -111,6 +111,22 @@ Codex last_token_usage snapshots are treated as direct deltas when present.
 Other cumulative snapshots go through a per-session cumulative tracker, so
 repeated scans do not add the same counter again.
 
+## Menu bar and limit alerts
+
+LLMeter lives in the macOS menu bar, where its item shows the app icon with
+today's tokens and cost as bold numbers over small captions, adapting to the
+light or dark menu bar. Clicking it opens a panel with the day's headline,
+the 7-day, 30-day and all-time totals, every connected account's limit
+windows and reset cards, the activity heatmap and a token trend by day, week,
+month or cumulative. **Open dashboard** brings the window back after it has
+been closed; the app keeps running in the background and quits from **Quit**
+(or ⌘Q). While no window is open, today's totals are refreshed every minute
+and limits every 10 minutes so that a macOS notification can fire when a
+window reaches 80% used, is exhausted, or resets; the same event also appears
+as a toast inside the app. Both behaviours are switched on under
+Settings → General and can be turned off there. Turning alerts on is also when
+macOS asks for notification permission.
+
 ## Privacy
 
 LLMeter never stores prompts, responses, reasoning content, chat messages, file
@@ -191,5 +207,5 @@ cargo test --workspace
 - OpenCode SQLite support is limited to the validated session/session_v2 token
   columns; other schemas are reported as unsupported instead of guessed.
 - The MVP focuses on the main window, local collection, aggregation, and
-  privacy. Menu-bar integration and a full settings action surface remain
-  follow-up work.
+  privacy, plus the menu bar item and limit alerts. A full settings action
+  surface remains follow-up work.

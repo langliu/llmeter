@@ -28,6 +28,8 @@ pub(crate) struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let asset = match path {
+            "app-icon.png" => Some(include_bytes!("../assets/AppIcon.png").as_slice()),
+            "menu-bar-icon.png" => Some(include_bytes!("../assets/MenuBarIcon.png").as_slice()),
             "providers/codex.svg" => {
                 Some(include_bytes!("../assets/providers/codex.svg").as_slice())
             }

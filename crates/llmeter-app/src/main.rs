@@ -2,6 +2,10 @@ mod app;
 mod assets;
 mod currency;
 mod i18n;
+mod limit_store;
+mod menu_bar;
+mod panel;
+mod shell;
 mod state;
 mod theme;
 mod views;
@@ -9,11 +13,7 @@ mod views;
 rust_i18n::i18n!("locales", fallback = "en");
 
 use anyhow::{Context, Result};
-use gpui::{
-    App, AppContext, Bounds, Styled, WindowBackgroundAppearance, WindowBounds, WindowOptions, px,
-    size,
-};
-use gpui_component::{ActiveTheme, Root, TitleBar};
+use gpui::App;
 use llmeter_collector::{Collector, hooks};
 use llmeter_core::Provider;
 use llmeter_storage::Database;
@@ -84,29 +84,14 @@ fn main() -> Result<()> {
     let collector = Collector::new(database);
 
     let application = gpui_platform::application().with_assets(assets::Assets);
+    // Clicking the Dock icon brings the window back instead of doing
+    // nothing while the app is resident in the menu bar.
+    application.on_reopen(|cx| shell::AppShell::reopen(cx));
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
-
-        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
-        cx.spawn(async move |cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitleBar::title_bar_options()),
-                    window_background: WindowBackgroundAppearance::Opaque,
-                    window_min_size: Some(size(px(980.0), px(640.0))),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    window.set_window_title("LLMeter");
-                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                    let view = cx.new(|cx| app::LLMeterView::new(collector.clone(), window, cx));
-                    cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
-                },
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .detach();
+        shell::AppShell::init(cx, collector);
+        let shell = cx.global::<shell::AppShellGlobal>().0.clone();
+        shell.update(cx, |shell, cx| shell.open_window(None, cx));
     });
     Ok(())
 }

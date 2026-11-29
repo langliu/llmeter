@@ -33,5 +33,29 @@ sys-locale.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Menu bar status item — AppKit NSStatusItem via objc2 (already in the
+# dependency tree through GPUI and gpui-component). NSEvent/NSScreen locate
+# the clicked item so the panel can open underneath it.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSColor",
+    "NSEvent",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSImageView",
+    "NSLayoutConstraint",
+    "NSScreen",
+    "NSStackView",
+    "NSStatusBar",
+    "NSStatusItem",
+    "NSStatusBarButton",
+    "NSTextField",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSArray", "NSGeometry", "NSValue", "NSString"] }
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

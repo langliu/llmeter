@@ -1,0 +1,1364 @@
+//! The menu bar panel: a compact dashboard shown in a popup window under the
+//! status item — today's headline, usage totals, provider limits, the
+//! activity heatmap and a token trend, plus the actions the item used to
+//! offer in its dropdown.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
+use gpui::{
+    AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    canvas, div, point, px, relative, size,
+};
+use gpui_component::{
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex, v_flex,
+};
+use llmeter_core::{LimitWindow, ProviderLimits, ResetCredit};
+use llmeter_storage::{DailyModelUsage, DailyUsage, DashboardQuery, Overview, SessionLoad};
+use rust_i18n::t;
+
+use crate::currency::{DisplayCurrency, format_amount};
+use crate::limit_store::LimitStore;
+use crate::menu_bar::{compact_tokens, compact_window_label};
+use crate::state::local_midnight;
+use crate::views::dashboard::{
+    HEATMAP_CELL, HEATMAP_GAP, HEATMAP_WEEKS, HeatmapCell, HeatmapView, build_heatmap_cells,
+    heatmap_level_color,
+};
+use crate::views::limits::{LIMIT_PROVIDERS, relative_duration};
+use crate::views::palette::Palette;
+use crate::views::provider_brand::provider_logo;
+
+/// Conditional builder helpers for element chains.
+trait WhenExt: Sized {
+    fn when(self, condition: bool, then: impl FnOnce(Self) -> Self) -> Self;
+    fn when_some<T>(self, value: Option<T>, then: impl FnOnce(Self, T) -> Self) -> Self;
+}
+
+impl<T> WhenExt for T {
+    fn when(self, condition: bool, then: impl FnOnce(Self) -> Self) -> Self {
+        if condition { then(self) } else { self }
+    }
+
+    fn when_some<U>(self, value: Option<U>, then: impl FnOnce(Self, U) -> Self) -> Self {
+        match value {
+            Some(value) => then(self, value),
+            None => self,
+        }
+    }
+}
+
+/// Panel size in points; the content is laid out for this width.
+pub(crate) const PANEL_WIDTH: f32 = 540.0;
+pub(crate) const PANEL_HEIGHT: f32 = 800.0;
+/// Height of the arrow pointing at the status item.
+const ARROW_HEIGHT: f32 = 10.0;
+const ARROW_HALF: f32 = 9.0;
+const CORNER: f32 = 16.0;
+
+/// Everything the panel shows, loaded in one dashboard query.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PanelData {
+    pub today: Overview,
+    pub seven_days: Overview,
+    pub thirty_days: Overview,
+    pub all_time: Overview,
+    /// Twenty weeks of daily totals ending today.
+    pub heatmap_daily: Vec<DailyUsage>,
+    pub heatmap_models: Vec<DailyModelUsage>,
+    /// All-time daily totals, ascending by day.
+    pub daily: Vec<DailyUsage>,
+    pub loaded_at: DateTime<Utc>,
+}
+
+impl PanelData {
+    pub(crate) fn load(
+        repository: &llmeter_storage::UsageRepository,
+    ) -> Result<Self, llmeter_storage::StorageError> {
+        let now = Utc::now();
+        let data = repository.load_dashboard(DashboardQuery {
+            today_start: local_midnight(Local::now().date_naive()),
+            seven_start: now - Duration::days(7),
+            thirty_start: now - Duration::days(30),
+            heatmap_start: now - Duration::days(147),
+            overview_start: DateTime::<Utc>::from_timestamp(0, 0).unwrap_or(now),
+            overview_end: now + Duration::seconds(1),
+            now_end: now + Duration::seconds(1),
+            session_load: SessionLoad::Skip,
+        })?;
+        Ok(Self {
+            today: data.today,
+            seven_days: data.seven_days,
+            thirty_days: data.thirty_days,
+            all_time: data.overview,
+            heatmap_daily: data.heatmap_daily,
+            heatmap_models: data.heatmap_models,
+            daily: data.overview_daily,
+            loaded_at: now,
+        })
+    }
+
+    /// The recorded day -> tokens map for all-time history.
+    fn by_day(&self) -> HashMap<NaiveDate, u64> {
+        self.daily
+            .iter()
+            .filter_map(|entry| {
+                NaiveDate::parse_from_str(&entry.day, "%Y-%m-%d")
+                    .ok()
+                    .map(|day| (day, entry.total_tokens))
+            })
+            .collect()
+    }
+
+    /// Days with recorded usage over the last `days` days (`u32::MAX` for
+    /// the whole history).
+    pub(crate) fn active_days(&self, days: u32) -> usize {
+        let today = Local::now().date_naive();
+        let since = today
+            .checked_sub_signed(Duration::days(days.into()))
+            .unwrap_or(NaiveDate::MIN);
+        self.by_day()
+            .into_iter()
+            .filter(|(day, tokens)| *tokens > 0 && *day > since && *day <= today)
+            .count()
+    }
+
+    /// Daily average over the last thirty days, divided by the days since
+    /// the first record when that history is shorter.
+    pub(crate) fn daily_average(&self) -> u64 {
+        let today = Local::now().date_naive();
+        let span = self
+            .by_day()
+            .into_iter()
+            .filter(|(_, tokens)| *tokens > 0)
+            .map(|(day, _)| (today - day).num_days() + 1)
+            .min()
+            .unwrap_or(30)
+            .clamp(1, 30);
+        self.thirty_days.total_tokens / span as u64
+    }
+}
+
+/// Trend granularities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TrendRange {
+    /// The last thirty days.
+    #[default]
+    Day,
+    /// The last twenty-six weeks.
+    Week,
+    /// The last twelve months.
+    Month,
+    /// Cumulative since the first record.
+    Total,
+}
+
+impl TrendRange {
+    fn label(self) -> String {
+        match self {
+            Self::Day => t!("panel.day").to_string(),
+            Self::Week => t!("panel.week").to_string(),
+            Self::Month => t!("panel.month").to_string(),
+            Self::Total => t!("panel.cumulative").to_string(),
+        }
+    }
+}
+
+/// One point of the trend chart: a label for the first/last point and a
+/// token count. Gaps are filled with zero so the x axis is a real time axis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrendPoint {
+    pub label: String,
+    pub tokens: u64,
+}
+
+pub(crate) fn trend_series(
+    data: &PanelData,
+    range: TrendRange,
+    today: NaiveDate,
+) -> Vec<TrendPoint> {
+    let by_day = data.by_day();
+    match range {
+        TrendRange::Day => (0..30)
+            .rev()
+            .map(|back| {
+                let day = today - Duration::days(back);
+                TrendPoint {
+                    label: day.format("%-m/%-d").to_string(),
+                    tokens: by_day.get(&day).copied().unwrap_or(0),
+                }
+            })
+            .collect(),
+        TrendRange::Week => {
+            let this_week =
+                today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+            (0..26)
+                .rev()
+                .map(|back| {
+                    let start = this_week - Duration::weeks(back);
+                    let tokens = (0..7)
+                        .map(|offset| {
+                            by_day
+                                .get(&(start + Duration::days(offset)))
+                                .copied()
+                                .unwrap_or(0)
+                        })
+                        .sum();
+                    TrendPoint {
+                        label: start.format("%-m/%-d").to_string(),
+                        tokens,
+                    }
+                })
+                .collect()
+        }
+        TrendRange::Month => {
+            let this_month =
+                NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+            (0..12)
+                .rev()
+                .map(|back| {
+                    let start = minus_months(this_month, back);
+                    let end = if back == 0 {
+                        today + Duration::days(1)
+                    } else {
+                        minus_months(this_month, back - 1)
+                    };
+                    let tokens = by_day
+                        .iter()
+                        .filter(|(day, _)| **day >= start && **day < end)
+                        .map(|(_, tokens)| *tokens)
+                        .sum();
+                    TrendPoint {
+                        label: start.format("%Y/%-m").to_string(),
+                        tokens,
+                    }
+                })
+                .collect()
+        }
+        TrendRange::Total => {
+            let mut running = 0u64;
+            let mut recorded = by_day
+                .iter()
+                .filter(|(_, tokens)| **tokens > 0)
+                .map(|(day, tokens)| (*day, *tokens))
+                .collect::<Vec<_>>();
+            recorded.sort_by_key(|(day, _)| *day);
+            recorded
+                .into_iter()
+                .map(|(day, tokens)| {
+                    running = running.saturating_add(tokens);
+                    TrendPoint {
+                        label: day.format("%Y/%-m").to_string(),
+                        tokens: running,
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+fn minus_months(date: NaiveDate, months: u32) -> NaiveDate {
+    let total = i32::from(date.year()) * 12 + date.month0() as i32 - months as i32;
+    let year = total.div_euclid(12);
+    let month = total.rem_euclid(12) as u32 + 1;
+    NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(date)
+}
+
+/// The popover content. It is the root view of its own window, so it draws
+/// the rounded surface and the arrow itself on a transparent background.
+pub(crate) struct MenuBarPanel {
+    limit_store: Entity<LimitStore>,
+    data: Option<PanelData>,
+    loading: bool,
+    trend_range: TrendRange,
+    heatmap: Entity<HeatmapView>,
+    heatmap_cells: Rc<Vec<HeatmapCell>>,
+    heatmap_day: NaiveDate,
+    currency: DisplayCurrency,
+    rates: llmeter_collector::fx::ExchangeRates,
+    arrow_x: f32,
+    was_active: bool,
+    _subscription: Subscription,
+    _activation: Subscription,
+}
+
+impl MenuBarPanel {
+    pub(crate) fn new(
+        limit_store: Entity<LimitStore>,
+        arrow_x: f32,
+        currency: DisplayCurrency,
+        rates: llmeter_collector::fx::ExchangeRates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let heatmap = cx.new(|_| HeatmapView::default());
+        let _subscription = cx.subscribe(&limit_store, |_, _, _, cx| cx.notify());
+        // The panel closes as soon as it stops being the key window: a click
+        // elsewhere, another app coming to the front, or Escape.
+        let _activation = cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                this.was_active = true;
+            } else if this.was_active {
+                window.remove_window();
+            }
+        });
+        Self {
+            limit_store,
+            data: None,
+            loading: true,
+            trend_range: TrendRange::default(),
+            heatmap,
+            heatmap_cells: Rc::new(Vec::new()),
+            heatmap_day: Local::now().date_naive(),
+            currency,
+            rates,
+            arrow_x,
+            was_active: false,
+            _subscription,
+            _activation,
+        }
+    }
+
+    pub(crate) fn apply_data(&mut self, data: PanelData, cx: &mut Context<Self>) {
+        let today = Local::now().date_naive();
+        self.heatmap_cells = Rc::new(build_heatmap_cells(
+            &data.heatmap_daily,
+            &data.heatmap_models,
+            today,
+        ));
+        self.heatmap_day = today;
+        self.data = Some(data);
+        self.loading = false;
+        cx.notify();
+    }
+
+    pub(crate) fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        self.loading = loading;
+        cx.notify();
+    }
+
+    fn cost(&self, usd: Option<f64>) -> Option<String> {
+        usd.map(|usd| format_amount(usd, self.currency, &self.rates))
+    }
+
+    fn sync_heatmap(&mut self, p: Palette, cx: &mut Context<Self>) -> Rc<Vec<HeatmapCell>> {
+        let today = Local::now().date_naive();
+        if today != self.heatmap_day && self.data.is_some() {
+            if let Some(data) = &self.data {
+                self.heatmap_cells = Rc::new(build_heatmap_cells(
+                    &data.heatmap_daily,
+                    &data.heatmap_models,
+                    today,
+                ));
+            }
+            self.heatmap_day = today;
+        }
+        let colors = [
+            heatmap_level_color(0, p),
+            heatmap_level_color(1, p),
+            heatmap_level_color(2, p),
+            heatmap_level_color(3, p),
+            heatmap_level_color(4, p),
+        ];
+        let cells = self.heatmap_cells.clone();
+        self.heatmap
+            .update(cx, |heatmap, cx| heatmap.sync(cells.clone(), colors, cx));
+        cells
+    }
+
+    fn refresh(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.limit_store.update(cx, |store, cx| store.refresh(cx));
+        self.loading = true;
+        cx.notify();
+        crate::shell::refresh_panel(cx);
+    }
+
+    fn render_header(
+        &self,
+        refreshing: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let today = self.data.as_ref().map(|data| data.today.total_tokens);
+        let headline = today
+            .map(|tokens| t!("panel.today", tokens = compact_tokens(tokens).as_str()).to_string());
+        h_flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .size(px(44.0))
+                    .flex_shrink_0()
+                    .child(gpui::img("menu-bar-icon.png").size_full()),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_3()
+                    .pr_4()
+                    .py_2()
+                    .rounded_full()
+                    .bg(p.muted)
+                    .when_some(headline.as_ref(), |this, _| {
+                        this.child(
+                            Icon::new(IconName::ChartPie)
+                                .size(px(14.0))
+                                .text_color(p.muted_foreground),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(headline.unwrap_or_else(|| t!("panel.loading").to_string())),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("panel-refresh")
+                    .ghost()
+                    .icon(IconName::Redo)
+                    .loading(refreshing || self.loading)
+                    .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_cards(&self, p: Palette) -> gpui::AnyElement {
+        let today = self.data.as_ref().map(|data| data.today.total_tokens);
+        let cards = [
+            (
+                t!("panel.today_label").to_string(),
+                today,
+                self.data
+                    .as_ref()
+                    .and_then(|data| self.cost(data.today.estimated_cost_usd)),
+            ),
+            (
+                t!("panel.days_7").to_string(),
+                self.data.as_ref().map(|data| data.seven_days.total_tokens),
+                self.data
+                    .as_ref()
+                    .map(|data| t!("panel.active_days", count = data.active_days(7)).to_string()),
+            ),
+            (
+                t!("panel.days_30").to_string(),
+                self.data.as_ref().map(|data| data.thirty_days.total_tokens),
+                self.data.as_ref().map(|data| {
+                    t!(
+                        "panel.per_day",
+                        tokens = compact_tokens(data.daily_average()).as_str()
+                    )
+                    .to_string()
+                }),
+            ),
+            (
+                t!("panel.total").to_string(),
+                self.data.as_ref().map(|data| data.all_time.total_tokens),
+                self.data
+                    .as_ref()
+                    .and_then(|data| self.cost(data.all_time.estimated_cost_usd)),
+            ),
+        ];
+        h_flex()
+            .w_full()
+            .gap_2()
+            .children(
+                cards
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, value, sub))| {
+                        v_flex()
+                            .id(("panel-card", index))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap_1()
+                            .p_3()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.tiles)
+                            .child(div().text_xs().text_color(p.muted_foreground).child(label))
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .line_height(px(26.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(
+                                        value
+                                            .map(compact_tokens)
+                                            .unwrap_or_else(|| "—".to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_foreground)
+                                    .child(sub.unwrap_or_else(|| " ".to_string())),
+                            )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_limits(
+        &self,
+        limits: &llmeter_core::LimitsSnapshot,
+        refreshing: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let now = Utc::now();
+        let visible = LIMIT_PROVIDERS
+            .iter()
+            .filter_map(|provider| limits.provider(*provider))
+            .filter(|item| {
+                item.configured && (!item.windows.is_empty() || item.authorization_required)
+            })
+            .collect::<Vec<_>>();
+        let mut list = v_flex().w_full().gap_4();
+        if visible.is_empty() {
+            list = list.child(
+                div()
+                    .text_sm()
+                    .text_color(p.muted_foreground)
+                    .child(t!("panel.no_limits")),
+            );
+        }
+        for item in &visible {
+            list = list.child(self.render_provider(item, refreshing, p, now, cx));
+        }
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("panel.limits_title")),
+                    )
+                    .child(
+                        Button::new("panel-limits-settings")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Settings)
+                            .on_click(|_, window, cx| {
+                                window.defer(cx, |window, cx| {
+                                    crate::shell::open_dashboard(
+                                        Some(crate::views::dashboard::DashboardPage::Limits),
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            }),
+                    ),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_provider(
+        &self,
+        item: &ProviderLimits,
+        refreshing: bool,
+        p: Palette,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let plan = item
+            .plan
+            .as_deref()
+            .filter(|plan| !plan.is_empty())
+            .map(str::to_string);
+        let mut rows = v_flex().w_full().gap_2();
+        for window in &item.windows {
+            rows = rows.child(limit_row(window, p, now));
+        }
+        let cards = item
+            .reset_cards
+            .iter()
+            .filter(|card| !card.is_expired(now))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !cards.is_empty() {
+            let mut card_rows = v_flex().w_full().gap_2().child(
+                div()
+                    .pt_1()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(t!("limits.reset_title")),
+            );
+            for (index, card) in cards.iter().enumerate() {
+                card_rows = card_rows.child(reset_row(index, card, p, now));
+            }
+            rows = rows.child(card_rows);
+        }
+        if item.authorization_required {
+            rows = rows.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(t!("panel.zcode_hint")),
+                    )
+                    .child(
+                        Button::new("panel-connect-zcode")
+                            .outline()
+                            .xsmall()
+                            .label(t!("limits.zcode_connect"))
+                            .disabled(refreshing)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.limit_store
+                                    .update(cx, |store, cx| store.connect_zcode(cx));
+                            })),
+                    ),
+            );
+        }
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_3()
+            .child(provider_logo(item.provider, 22.0))
+            .child(
+                v_flex()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(item.provider.display_name()),
+                            )
+                            .when_some(plan, |this, plan| {
+                                this.child(
+                                    div().text_xs().text_color(p.muted_foreground).child(plan),
+                                )
+                            }),
+                    )
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
+    fn render_activity(&mut self, p: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.sync_heatmap(p, cx);
+        let active = self
+            .data
+            .as_ref()
+            .map(|data| data.active_days(usize::MAX as u32));
+        let cell = HEATMAP_CELL;
+        let gap = HEATMAP_GAP;
+        let today = Local::now().date_naive();
+        let start = today
+            - Duration::days(i64::from(today.weekday().num_days_from_sunday()))
+            - Duration::days((HEATMAP_WEEKS - 1) * 7);
+        let mut month_grid = h_flex().gap(px(gap));
+        for week in 0..HEATMAP_WEEKS {
+            let week_start = start + Duration::days(week * 7);
+            let month = if week == 0 {
+                (week_start.day() <= 14).then_some(week_start.month())
+            } else {
+                (0..7).find_map(|offset| {
+                    let date = week_start + Duration::days(offset);
+                    (date <= today && date.day() == 1).then_some(date.month())
+                })
+            };
+            month_grid = month_grid.child(
+                div().w(px(cell)).flex_shrink_0().child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(
+                            month
+                                .map(|month| {
+                                    t!("overview.heatmap_month", month = month).to_string()
+                                })
+                                .unwrap_or_default(),
+                        ),
+                ),
+            );
+        }
+        let weekday_labels = [
+            t!("overview.heatmap_sun").to_string(),
+            t!("overview.heatmap_mon").to_string(),
+            t!("overview.heatmap_tue").to_string(),
+            t!("overview.heatmap_wed").to_string(),
+            t!("overview.heatmap_thu").to_string(),
+            t!("overview.heatmap_fri").to_string(),
+            t!("overview.heatmap_sat").to_string(),
+        ];
+        let mut weekday_column = v_flex().gap(px(gap)).w(px(18.0)).flex_shrink_0();
+        for label in weekday_labels {
+            weekday_column = weekday_column.child(
+                div()
+                    .h(px(cell))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(label),
+            );
+        }
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("panel.activity")),
+                    )
+                    .child(
+                        div().text_xs().text_color(p.muted_foreground).child(
+                            active
+                                .map(|count| {
+                                    t!("panel.active_days_total", count = count).to_string()
+                                })
+                                .unwrap_or_default(),
+                        ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap(px(gap))
+                    .items_end()
+                    .child(
+                        h_flex()
+                            .gap(px(gap))
+                            .child(div().w(px(18.0)))
+                            .child(month_grid),
+                    )
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap(px(gap))
+                            .child(weekday_column)
+                            .child(self.heatmap.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(t!("overview.heatmap_less"))
+                    .children((0..5).map(|level| {
+                        div()
+                            .size(px(12.0))
+                            .rounded_sm()
+                            .bg(heatmap_level_color(level, p))
+                    }))
+                    .child(t!("overview.heatmap_more")),
+            )
+            .into_any_element()
+    }
+
+    fn render_trend(&self, p: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let today = Local::now().date_naive();
+        let series = self
+            .data
+            .as_ref()
+            .map(|data| trend_series(data, self.trend_range, today))
+            .unwrap_or_default();
+        let max = series.iter().map(|point| point.tokens).max().unwrap_or(0);
+        let points = series.len();
+        let line = p.link;
+        let fill_color = p.link.opacity(0.18);
+        let grid = p.border.opacity(0.8);
+        let first = series
+            .first()
+            .map(|point| point.label.clone())
+            .unwrap_or_default();
+        let last = series
+            .last()
+            .map(|point| point.label.clone())
+            .unwrap_or_default();
+        let ranges = [
+            TrendRange::Day,
+            TrendRange::Week,
+            TrendRange::Month,
+            TrendRange::Total,
+        ];
+        let selected = self.trend_range;
+
+        let chart = div()
+            .id("panel-trend-chart")
+            .relative()
+            .w_full()
+            .h(px(150.0))
+            .child(
+                v_flex()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .h(px(132.0))
+                    .w(px(56.0))
+                    .justify_between()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(compact_tokens(max))
+                    .child(compact_tokens(max / 2))
+                    .child("0"),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let plot = Bounds {
+                            origin: point(bounds.origin.x + px(60.0), bounds.origin.y),
+                            size: size(bounds.size.width - px(60.0), px(132.0)),
+                        };
+                        for fraction in [0.0, 0.5, 1.0] {
+                            let y = plot.origin.y + px(132.0 * fraction);
+                            window.paint_quad(gpui::fill(
+                                Bounds {
+                                    origin: point(plot.origin.x, y),
+                                    size: size(plot.size.width, px(1.0)),
+                                },
+                                grid,
+                            ));
+                        }
+                        if points == 0 {
+                            return;
+                        }
+                        let step = if points > 1 {
+                            plot.size.width / (points - 1) as f32
+                        } else {
+                            plot.size.width
+                        };
+                        let curve = series
+                            .iter()
+                            .enumerate()
+                            .map(|(index, entry)| {
+                                point(
+                                    plot.origin.x + step * index as f32,
+                                    plot.origin.y
+                                        + px(
+                                            132.0 * (1.0 - entry.tokens as f32 / max.max(1) as f32)
+                                        ),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let baseline = plot.origin.y + px(132.0);
+                        if let Ok(area) = trend_path(&curve, Some(baseline)) {
+                            window.paint_path(area, fill_color);
+                        }
+                        // The line is a thin band: GPUI paints filled paths
+                        // only, so stroke it as the area between two curves
+                        // offset by a pixel.
+                        let upper = curve
+                            .iter()
+                            .map(|p| point(p.x, p.y - px(1.0)))
+                            .collect::<Vec<_>>();
+                        let lower = curve
+                            .iter()
+                            .rev()
+                            .map(|p| point(p.x, p.y + px(1.0)))
+                            .collect::<Vec<_>>();
+                        let mut band = upper;
+                        band.extend(lower);
+                        if let Ok(band) = trend_path(&band, None) {
+                            window.paint_path(band, line);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(60.0))
+                    .right_0()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(first)
+                    .child(last),
+            );
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("panel.trend")),
+                    )
+                    .child(
+                        h_flex()
+                            .id("panel-trend-range")
+                            .p(px(2.0))
+                            .rounded_md()
+                            .bg(p.muted)
+                            .children(ranges.into_iter().map(|range| {
+                                div()
+                                    .id(("panel-trend-range", range as usize))
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .when(range == selected, |this| {
+                                        this.bg(p.popover)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                    })
+                                    .when(range != selected, |this| {
+                                        this.text_color(p.muted_foreground)
+                                    })
+                                    .child(range.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.trend_range != range {
+                                            this.trend_range = range;
+                                            cx.notify();
+                                        }
+                                    }))
+                            })),
+                    ),
+            )
+            .child(chart)
+            .into_any_element()
+    }
+
+    fn render_footer(&self, p: Palette) -> gpui::AnyElement {
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .px(px(20.0))
+            .py(px(12.0))
+            .border_t_1()
+            .border_color(p.border)
+            .child(
+                Button::new("panel-open")
+                    .ghost()
+                    .icon(IconName::LayoutDashboard)
+                    .label(t!("panel.open").to_string())
+                    .on_click(|_, window, cx| {
+                        window.defer(cx, |window, cx| {
+                            crate::shell::open_dashboard(None, window, cx)
+                        });
+                    }),
+            )
+            .child(
+                Button::new("panel-quit")
+                    .ghost()
+                    .icon(IconName::Close)
+                    .label(t!("panel.quit").to_string())
+                    .on_click(|_, _, cx| cx.quit()),
+            )
+            .into_any_element()
+    }
+}
+
+/// A smooth curve through `points` (quadratic segments through midpoints),
+/// closed along `baseline` when given so it can be filled.
+fn trend_path(
+    points: &[Point<Pixels>],
+    baseline: Option<Pixels>,
+) -> anyhow::Result<gpui::Path<Pixels>> {
+    let Some(first) = points.first().copied() else {
+        return gpui::PathBuilder::fill().build();
+    };
+    let Some(last) = points.last().copied() else {
+        return gpui::PathBuilder::fill().build();
+    };
+    let mut path = gpui::PathBuilder::fill();
+    if let Some(baseline) = baseline {
+        path.move_to(point(first.x, baseline));
+        path.line_to(first);
+    } else {
+        path.move_to(first);
+    }
+    for pair in points.windows(2) {
+        let current = pair[0];
+        let next = pair[1];
+        path.curve_to(
+            point((current.x + next.x) / 2.0, (current.y + next.y) / 2.0),
+            current,
+        );
+    }
+    path.line_to(last);
+    if let Some(baseline) = baseline {
+        path.line_to(point(last.x, baseline));
+        path.close();
+    }
+    path.build()
+}
+
+fn limit_row(window: &LimitWindow, p: Palette, now: DateTime<Utc>) -> gpui::AnyElement {
+    let ratio = (window.used_percent / 100.0).clamp(0.0, 1.0) as f32;
+    let color = if window.quota_exceeded || window.used_percent >= 90.0 {
+        p.danger
+    } else if window.used_percent >= 75.0 {
+        p.warning
+    } else {
+        p.link
+    };
+    let reset = window.reset_at.map(|reset| relative_duration(reset, now));
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(60.0))
+                .flex_shrink_0()
+                .truncate()
+                .text_sm()
+                .text_color(p.muted_foreground)
+                .child(compact_window_label(&window.key)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(6.0))
+                .overflow_hidden()
+                .rounded_full()
+                .bg(p.muted)
+                .child(div().h_full().w(relative(ratio)).rounded_full().bg(color)),
+        )
+        .child(
+            div()
+                .w(px(40.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.foreground)
+                .child(format!("{}%", window.used_percent.round() as i64)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_right()
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child(reset.unwrap_or_default()),
+        )
+        .into_any_element()
+}
+
+fn reset_row(index: usize, card: &ResetCredit, p: Palette, now: DateTime<Utc>) -> gpui::AnyElement {
+    let expires = card
+        .expires_at
+        .with_timezone(&Local)
+        .format("%-m/%d %H:%M")
+        .to_string();
+    let ratio = card.remaining_ratio(now).unwrap_or(1.0) as f32;
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(60.0))
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(p.muted_foreground)
+                .child(format!("{} {}", t!("limits.reset_card"), index + 1)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(6.0))
+                .overflow_hidden()
+                .rounded_full()
+                .bg(p.muted)
+                .child(div().h_full().w(relative(ratio)).rounded_full().bg(p.link)),
+        )
+        .child(
+            div()
+                .w(px(84.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child(expires),
+        )
+        .into_any_element()
+}
+
+impl Render for MenuBarPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::from_app(cx);
+        let (limits, refreshing) = self.limit_store.read_with(cx, |store, _| {
+            (store.snapshot().clone(), store.refreshing())
+        });
+        let surface = p.popover;
+        let border = p.border;
+        let arrow_x = self.arrow_x;
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family(cx.theme().font_family.clone())
+            .text_color(p.foreground)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .pt(px(ARROW_HEIGHT))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .h_full()
+                            .rounded(px(CORNER))
+                            .border_1()
+                            .border_color(border)
+                            .bg(surface)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("panel-scroll")
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .overflow_y_scroll()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .p_5()
+                                            .gap_5()
+                                            .child(self.render_header(refreshing, p, cx))
+                                            .child(self.render_cards(p))
+                                            .child(self.render_limits(&limits, refreshing, p, cx))
+                                            .child(self.render_activity(p, cx))
+                                            .child(self.render_trend(p, cx)),
+                                    ),
+                            )
+                            .child(self.render_footer(p)),
+                    )
+                    // Painted after the surface so it covers the border where
+                    // the arrow joins it.
+                    .child(
+                        canvas(
+                            move |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let x = bounds.origin.x + px(arrow_x);
+                                let base = bounds.origin.y + px(ARROW_HEIGHT + 1.0);
+                                let tip = point(x, bounds.origin.y);
+                                let outer = gpui::PathBuilder::fill();
+                                let mut path = outer;
+                                path.move_to(point(x - px(ARROW_HALF + 1.0), base));
+                                path.line_to(point(x + px(ARROW_HALF + 1.0), base));
+                                path.line_to(point(tip.x, tip.y - px(1.0)));
+                                path.close();
+                                if let Ok(path) = path.build() {
+                                    window.paint_path(path, border);
+                                }
+                                let mut inner = gpui::PathBuilder::fill();
+                                inner.move_to(point(x - px(ARROW_HALF), base));
+                                inner.line_to(point(x + px(ARROW_HALF), base));
+                                inner.line_to(tip);
+                                inner.close();
+                                if let Ok(path) = inner.build() {
+                                    window.paint_path(path, surface);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(ARROW_HEIGHT + 1.0)),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn day(day: &str, tokens: u64) -> DailyUsage {
+        DailyUsage {
+            day: day.to_string(),
+            total_tokens: tokens,
+            estimated_cost_usd: None,
+        }
+    }
+
+    #[test]
+    fn daily_trend_fills_missing_days() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let data = PanelData {
+            daily: vec![day("2026-11-29", 300), day("2026-11-27", 100)],
+            ..PanelData::default()
+        };
+        let series = trend_series(&data, TrendRange::Day, today);
+        assert_eq!(series.len(), 30);
+        assert_eq!(series[29].tokens, 300);
+        assert_eq!(series[28].tokens, 0);
+        assert_eq!(series[27].tokens, 100);
+        assert_eq!(series[0].label, "10/31");
+    }
+
+    #[test]
+    fn weekly_and_monthly_trends_aggregate() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap(); // a Sunday
+        let data = PanelData {
+            daily: vec![
+                day("2026-11-23", 10), // this week (Mon)
+                day("2026-11-24", 20),
+                day("2026-11-16", 40), // last week
+                day("2026-10-01", 5),  // last month
+            ],
+            ..PanelData::default()
+        };
+        let weeks = trend_series(&data, TrendRange::Week, today);
+        assert_eq!(weeks.len(), 26);
+        assert_eq!(weeks[25].tokens, 30);
+        assert_eq!(weeks[24].tokens, 40);
+        let months = trend_series(&data, TrendRange::Month, today);
+        assert_eq!(months.len(), 12);
+        assert_eq!(months[11].tokens, 70);
+        assert_eq!(months[10].tokens, 5);
+        assert_eq!(months[11].label, "2026/11");
+    }
+
+    #[test]
+    fn cumulative_trend_sums_every_recorded_day() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let data = PanelData {
+            daily: vec![day("2026-10-02", 5), day("2026-10-01", 7)],
+            ..PanelData::default()
+        };
+        let series = trend_series(&data, TrendRange::Total, today);
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].label, "2026/10");
+        assert_eq!(series[1].tokens, 12);
+    }
+
+    /// The panel is the root of its own window: it must render every
+    /// section, in every trend range, without a `Root` wrapper.
+    #[gpui::test]
+    fn panel_renders_every_section_and_trend_range(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext;
+        use llmeter_core::{LimitWindow, LimitsSnapshot, Provider, ProviderLimits, ResetCredit};
+        use llmeter_storage::Database;
+
+        let database = Database::open_in_memory().expect("in-memory database");
+        cx.update(gpui_component::init);
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            let store = cx.new(|cx| LimitStore::new(database.clone(), cx));
+            MenuBarPanel::new(
+                store,
+                120.0,
+                DisplayCurrency::default(),
+                Default::default(),
+                window,
+                cx,
+            )
+        });
+        let now = Utc::now();
+        let reset_at = Some(now + Duration::hours(3));
+        let limits = LimitsSnapshot {
+            fetched_at: Some(now),
+            providers: vec![ProviderLimits {
+                provider: Provider::Codex,
+                configured: true,
+                plan: Some("Plus".into()),
+                windows: vec![
+                    LimitWindow::new("five_hour", 2.0),
+                    LimitWindow::new("seven_day", 95.0),
+                ],
+                reset_cards: (0..3)
+                    .map(|index| ResetCredit {
+                        granted_at: Some(now - Duration::days(1)),
+                        expires_at: now + Duration::days(2 + index),
+                        title: String::new(),
+                    })
+                    .collect(),
+                captured_at: now,
+                ..ProviderLimits::not_configured(Provider::Codex, now)
+            }],
+        };
+        let mut data = PanelData::default();
+        data.today.total_tokens = 49_300_000;
+        data.all_time.estimated_cost_usd = Some(5970.74);
+        data.daily = (0..40)
+            .map(|back| {
+                let date = Local::now().date_naive() - Duration::days(back);
+                day(
+                    &date.format("%Y-%m-%d").to_string(),
+                    1_000_000 * (40 - back) as u64,
+                )
+            })
+            .collect();
+        panel.update(cx, |panel, cx| {
+            panel.limit_store.update(cx, |store, cx| {
+                store.apply(crate::limit_store::LimitUpdate::All(limits), cx)
+            });
+            panel.apply_data(data, cx);
+        });
+        cx.run_until_parked();
+        for range in [
+            TrendRange::Week,
+            TrendRange::Month,
+            TrendRange::Total,
+            TrendRange::Day,
+        ] {
+            panel.update(cx, |panel, cx| {
+                panel.trend_range = range;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        // A fresh panel (still loading, no limits) renders too.
+        panel.update(cx, |panel, cx| {
+            panel.data = None;
+            panel.loading = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn averages_and_active_days_follow_the_recorded_history() {
+        let today = Local::now().date_naive();
+        let mut data = PanelData::default();
+        data.thirty_days.total_tokens = 3_000_000;
+        assert_eq!(data.daily_average(), 100_000);
+        data.daily = vec![day(&today.format("%Y-%m-%d").to_string(), 1_000)];
+        assert_eq!(data.active_days(7), 1);
+        assert_eq!(data.daily_average(), 3_000_000);
+    }
+}

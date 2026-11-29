@@ -1588,9 +1588,9 @@ fn provider_color(provider: Provider, p: Palette) -> Rgba {
     }
 }
 
-const HEATMAP_WEEKS: i64 = 20;
-const HEATMAP_CELL: f32 = 12.0;
-const HEATMAP_GAP: f32 = 3.0;
+pub(crate) const HEATMAP_WEEKS: i64 = 20;
+pub(crate) const HEATMAP_CELL: f32 = 12.0;
+pub(crate) const HEATMAP_GAP: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeatmapCell {
@@ -1629,7 +1629,12 @@ impl Default for HeatmapView {
 }
 
 impl HeatmapView {
-    fn sync(&mut self, cells: Rc<Vec<HeatmapCell>>, colors: [Hsla; 5], cx: &mut Context<Self>) {
+    pub(crate) fn sync(
+        &mut self,
+        cells: Rc<Vec<HeatmapCell>>,
+        colors: [Hsla; 5],
+        cx: &mut Context<Self>,
+    ) {
         if self.cells.as_ref() != cells.as_ref() || self.colors != colors {
             self.cells = cells;
             self.colors = colors;
@@ -1974,7 +1979,7 @@ fn heatmap_level(value: u64, max_value: u64) -> usize {
     }
 }
 
-fn heatmap_level_color(level: usize, p: Palette) -> gpui::Hsla {
+pub(crate) fn heatmap_level_color(level: usize, p: Palette) -> gpui::Hsla {
     match level {
         0 => p.muted,
         1 => p.link.opacity(0.22),

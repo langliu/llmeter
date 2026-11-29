@@ -12,7 +12,7 @@ use crate::{
     views::{palette::Palette, provider_brand::provider_logo},
 };
 
-const LIMIT_PROVIDERS: [Provider; 8] = [
+pub(crate) const LIMIT_PROVIDERS: [Provider; 8] = [
     Provider::Claude,
     Provider::Codex,
     Provider::Cursor,
@@ -540,7 +540,7 @@ fn empty_message(limits: Option<&ProviderLimits>, refreshing: bool) -> String {
     }
 }
 
-fn window_label(key: &str) -> String {
+pub(crate) fn window_label(key: &str) -> String {
     match key {
         "five_hour" => t!("limits.window_5h").to_string(),
         "seven_day" => t!("limits.window_7d").to_string(),
@@ -610,7 +610,7 @@ fn compact_number(value: f64) -> String {
     }
 }
 
-fn relative_time(value: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub(crate) fn relative_time(value: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let seconds = (now - value).num_seconds().max(0);
     if seconds < 60 {
         return t!("limits.just_now").to_string();
@@ -627,7 +627,7 @@ fn relative_time(value: DateTime<Utc>, now: DateTime<Utc>) -> String {
         .to_string()
 }
 
-fn relative_duration(value: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub(crate) fn relative_duration(value: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let minutes = (value - now).num_minutes().max(0);
     if minutes < 60 {
         t!("limits.minutes", count = minutes).to_string()

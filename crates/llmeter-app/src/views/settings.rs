@@ -29,15 +29,17 @@ pub(crate) enum HookUiAction {
 pub(crate) enum SettingsSection {
     #[default]
     Appearance,
+    General,
     Data,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 2] = [Self::Appearance, Self::Data];
+    const ALL: [Self; 3] = [Self::Appearance, Self::General, Self::Data];
 
     fn label(self) -> String {
         match self {
             Self::Appearance => t!("settings.appearance").to_string(),
+            Self::General => t!("settings.general").to_string(),
             Self::Data => t!("settings.data").to_string(),
         }
     }
@@ -45,6 +47,7 @@ impl SettingsSection {
     fn icon(self) -> IconName {
         match self {
             Self::Appearance => IconName::Palette,
+            Self::General => IconName::Bell,
             Self::Data => IconName::HardDrive,
         }
     }
@@ -80,6 +83,9 @@ pub(crate) fn settings_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
                         .child(match section {
                             SettingsSection::Appearance => {
                                 appearance_card(view, p, cx).into_any_element()
+                            }
+                            SettingsSection::General => {
+                                general_card(view, p, cx).into_any_element()
                             }
                             SettingsSection::Data => data_card(view, p, cx).into_any_element(),
                         })
@@ -216,6 +222,39 @@ fn appearance_card(
             t!("settings.currency").to_string(),
             t!("settings.currency_subtitle").to_string(),
             Some(currency_control(view, cx).into_any_element()),
+            false,
+            p,
+        ))
+}
+
+fn general_card(view: &LLMeterView, p: Palette, cx: &mut Context<LLMeterView>) -> impl IntoElement {
+    card(p)
+        .child(section_header(t!("settings.general").to_string(), p))
+        .child(setting_row(
+            t!("settings.menu_bar").to_string(),
+            t!("settings.menu_bar_subtitle").to_string(),
+            Some(
+                Switch::new("menu-bar")
+                    .checked(view.menu_bar_enabled)
+                    .on_click(cx.listener(|view, enabled, _, cx| {
+                        view.set_menu_bar_enabled(*enabled, cx);
+                    }))
+                    .into_any_element(),
+            ),
+            true,
+            p,
+        ))
+        .child(setting_row(
+            t!("settings.limit_alerts").to_string(),
+            t!("settings.limit_alerts_subtitle").to_string(),
+            Some(
+                Switch::new("limit-alerts")
+                    .checked(view.limit_alerts_enabled(cx))
+                    .on_click(cx.listener(|view, enabled, _, cx| {
+                        view.set_limit_alerts_enabled(*enabled, cx);
+                    }))
+                    .into_any_element(),
+            ),
             false,
             p,
         ))
