@@ -64,6 +64,7 @@ impl LimitRepository {
             Provider::Qoder,
             Provider::Trae,
             Provider::ZCode,
+            Provider::Antigravity,
         ] {
             if let Some(mut limits) = self.load(provider)? {
                 if limits.cache_is_too_old(now) {
@@ -164,5 +165,44 @@ mod tests {
         repository.save(&old).unwrap();
 
         assert!(repository.load_snapshot().unwrap().providers.is_empty());
+    }
+
+    #[test]
+    fn startup_snapshot_includes_every_limit_provider() {
+        let repository = LimitRepository::new(Database::open_in_memory().unwrap());
+        for provider in [
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Grok,
+            Provider::Cursor,
+            Provider::Qoder,
+            Provider::Trae,
+            Provider::ZCode,
+            Provider::Antigravity,
+        ] {
+            repository
+                .save(&ProviderLimits {
+                    provider,
+                    configured: true,
+                    plan: None,
+                    windows: vec![LimitWindow::new("seven_day", 10.0)],
+                    reset_cards: Vec::new(),
+                    captured_at: Utc::now(),
+                    source: LimitSource::ProviderApi,
+                    stale: false,
+                    authorization_required: false,
+                    error: None,
+                    last_error: None,
+                })
+                .unwrap();
+        }
+
+        let loaded = repository.load_snapshot().unwrap();
+
+        assert_eq!(loaded.providers.len(), 8);
+        for limits in &loaded.providers {
+            assert!(limits.stale);
+            assert_eq!(limits.source, LimitSource::DiskCache);
+        }
     }
 }
