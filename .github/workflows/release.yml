@@ -39,7 +39,7 @@ jobs:
           key: aarch64-apple-darwin
 
       - name: Run Workspace Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Install cargo-bundle
         run: |
@@ -49,6 +49,9 @@ jobs:
 
       - name: Build macOS App Bundle & Binary
         run: |
+          # cargo-bundle has no --locked flag, so the lockfile is verified by a
+          # plain build first; cargo-bundle then reuses that fresh binary.
+          cargo build --release --locked --target $TARGET -p llmeter-app
           cargo bundle --release --target $TARGET -p llmeter-app
 
       - name: Ad-hoc Code Sign App Bundle

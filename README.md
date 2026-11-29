@@ -163,6 +163,18 @@ cargo bundle --release -p llmeter-app
 open target/release/bundle/osx/LLMeter.app
 ~~~
 
+### Dependencies
+
+`Cargo.lock` is committed and releases build with `--locked`, so a build uses
+exactly the locked versions. Update a single dependency with
+`cargo update -p <crate>` (or `cargo upgrade` from `cargo-edit`); never run a
+blanket `cargo update`, which fails on the git-based GPUI tree. GPUI and
+gpui-component track moving git branches: upgrade both together in one change,
+because a newer upstream gpui-component requires a matching GPUI revision.
+Do not add `rev` pins to the workspace git dependencies; gpui-component's
+manifest resolves the same repositories without a rev, and a pin produces
+duplicate crates.
+
 The notify subcommand is intentionally lightweight: it writes a local signal
 and exits. The running app performs the actual incremental parse.
 The rescan subcommand clears usage and cursors only for providers that can be
