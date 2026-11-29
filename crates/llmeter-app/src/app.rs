@@ -1132,6 +1132,7 @@ impl LLMeterView {
             &self.snapshot.heatmap_daily,
             &self.snapshot.heatmap_models,
             today,
+            crate::views::dashboard::HEATMAP_WEEKS,
         ));
         *self.heatmap_cells_cache.borrow_mut() = crate::views::dashboard::HeatmapCellsCache {
             valid: true,

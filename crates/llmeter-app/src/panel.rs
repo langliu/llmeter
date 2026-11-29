@@ -8,9 +8,9 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
 use gpui::{
-    AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    canvas, div, point, px, relative, size,
+    App, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, TextAlign, TextRun, Window, canvas, div, point, px, relative, size,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -26,8 +26,7 @@ use crate::limit_store::LimitStore;
 use crate::menu_bar::{compact_tokens, compact_window_label};
 use crate::state::local_midnight;
 use crate::views::dashboard::{
-    HEATMAP_CELL, HEATMAP_GAP, HEATMAP_WEEKS, HeatmapCell, HeatmapView, build_heatmap_cells,
-    heatmap_level_color,
+    HEATMAP_CELL, HEATMAP_GAP, HeatmapCell, HeatmapView, build_heatmap_cells, heatmap_level_color,
 };
 use crate::views::limits::{LIMIT_PROVIDERS, relative_duration};
 use crate::views::palette::Palette;
@@ -55,10 +54,18 @@ impl<T> WhenExt for T {
 /// Panel size in points; the content is laid out for this width.
 pub(crate) const PANEL_WIDTH: f32 = 540.0;
 pub(crate) const PANEL_HEIGHT: f32 = 800.0;
+/// Outer horizontal padding of the scrollable panel body.
+const PANEL_BODY_PADDING_X: f32 = 16.0;
+/// Inner horizontal padding of the activity card.
+const PANEL_CARD_PADDING_X: f32 = 14.0;
 /// Height of the arrow pointing at the status item.
 const ARROW_HEIGHT: f32 = 10.0;
 const ARROW_HALF: f32 = 9.0;
 const CORNER: f32 = 16.0;
+/// Weeks shown in the activity heatmap inside the activity card.
+/// Card inner width is 540 - 32 - 28 = 480px; 18 + 3 for the weekday column
+/// plus 30 × 12 + 29 × 3 = 468px fills the card cleanly with even margins.
+const PANEL_HEATMAP_WEEKS: i64 = 30;
 
 /// Everything the panel shows, loaded in one dashboard query.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,7 +74,7 @@ pub(crate) struct PanelData {
     pub seven_days: Overview,
     pub thirty_days: Overview,
     pub all_time: Overview,
-    /// Twenty weeks of daily totals ending today.
+    /// Thirty weeks of daily totals ending today.
     pub heatmap_daily: Vec<DailyUsage>,
     pub heatmap_models: Vec<DailyModelUsage>,
     /// All-time daily totals, ascending by day.
@@ -84,7 +91,7 @@ impl PanelData {
             today_start: local_midnight(Local::now().date_naive()),
             seven_start: now - Duration::days(7),
             thirty_start: now - Duration::days(30),
-            heatmap_start: now - Duration::days(147),
+            heatmap_start: now - Duration::days((PANEL_HEATMAP_WEEKS + 1) * 7),
             overview_start: DateTime::<Utc>::from_timestamp(0, 0).unwrap_or(now),
             overview_end: now + Duration::seconds(1),
             now_end: now + Duration::seconds(1),
@@ -136,7 +143,7 @@ impl PanelData {
             .into_iter()
             .filter(|(_, tokens)| *tokens > 0)
             .map(|(day, _)| (today - day).num_days() + 1)
-            .min()
+            .max()
             .unwrap_or(30)
             .clamp(1, 30);
         self.thirty_days.total_tokens / span as u64
@@ -295,7 +302,7 @@ impl MenuBarPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let heatmap = cx.new(|_| HeatmapView::default());
+        let heatmap = cx.new(|_| HeatmapView::default().with_weeks(PANEL_HEATMAP_WEEKS));
         let _subscription = cx.subscribe(&limit_store, |_, _, _, cx| cx.notify());
         // The panel closes as soon as it stops being the key window: a click
         // elsewhere, another app coming to the front, or Escape.
@@ -329,6 +336,7 @@ impl MenuBarPanel {
             &data.heatmap_daily,
             &data.heatmap_models,
             today,
+            PANEL_HEATMAP_WEEKS,
         ));
         self.heatmap_day = today;
         self.data = Some(data);
@@ -353,6 +361,7 @@ impl MenuBarPanel {
                     &data.heatmap_daily,
                     &data.heatmap_models,
                     today,
+                    PANEL_HEATMAP_WEEKS,
                 ));
             }
             self.heatmap_day = today;
@@ -388,10 +397,10 @@ impl MenuBarPanel {
             .map(|tokens| t!("panel.today", tokens = compact_tokens(tokens).as_str()).to_string());
         h_flex()
             .items_center()
-            .gap_3()
+            .gap(px(10.0))
             .child(
                 div()
-                    .size(px(44.0))
+                    .size(px(36.0))
                     .flex_shrink_0()
                     .child(gpui::img("menu-bar-icon.png").size_full()),
             )
@@ -399,22 +408,24 @@ impl MenuBarPanel {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .pl_3()
-                    .pr_4()
-                    .py_2()
+                    .px(px(12.0))
+                    .py(px(6.0))
                     .rounded_full()
-                    .bg(p.muted)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.tiles)
                     .when_some(headline.as_ref(), |this, _| {
                         this.child(
                             Icon::new(IconName::ChartPie)
                                 .size(px(14.0))
-                                .text_color(p.muted_foreground),
+                                .text_color(p.link),
                         )
                     })
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
                             .child(headline.unwrap_or_else(|| t!("panel.loading").to_string())),
                     ),
             )
@@ -422,6 +433,7 @@ impl MenuBarPanel {
             .child(
                 Button::new("panel-refresh")
                     .ghost()
+                    .small()
                     .icon(IconName::Redo)
                     .loading(refreshing || self.loading)
                     .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
@@ -478,17 +490,27 @@ impl MenuBarPanel {
                             .flex_1()
                             .min_w(px(0.0))
                             .gap_1()
-                            .p_3()
+                            .px(px(12.0))
+                            .py(px(10.0))
                             .rounded_xl()
                             .border_1()
                             .border_color(p.border)
                             .bg(p.tiles)
-                            .child(div().text_xs().text_color(p.muted_foreground).child(label))
                             .child(
                                 div()
-                                    .text_xl()
-                                    .line_height(px(26.0))
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.muted_foreground)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_lg()
+                                    .line_height(px(22.0))
                                     .font_weight(FontWeight::BOLD)
+                                    .text_color(p.foreground)
                                     .child(
                                         value
                                             .map(compact_tokens)
@@ -497,6 +519,7 @@ impl MenuBarPanel {
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(p.muted_foreground)
                                     .child(sub.unwrap_or_else(|| " ".to_string())),
@@ -521,10 +544,16 @@ impl MenuBarPanel {
                 item.configured && (!item.windows.is_empty() || item.authorization_required)
             })
             .collect::<Vec<_>>();
-        let mut list = v_flex().w_full().gap_4();
+        let mut list = v_flex().w_full().gap(px(10.0));
         if visible.is_empty() {
             list = list.child(
                 div()
+                    .w_full()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.tiles)
+                    .p_4()
                     .text_sm()
                     .text_color(p.muted_foreground)
                     .child(t!("panel.no_limits")),
@@ -535,16 +564,18 @@ impl MenuBarPanel {
         }
         v_flex()
             .w_full()
-            .gap_3()
+            .gap(px(10.0))
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
+                    .px(px(2.0))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
                             .child(t!("panel.limits_title")),
                     )
                     .child(
@@ -580,36 +611,40 @@ impl MenuBarPanel {
             .as_deref()
             .filter(|plan| !plan.is_empty())
             .map(str::to_string);
-        let mut rows = v_flex().w_full().gap_2();
+        let mut body = v_flex().w_full().gap(px(8.0));
         for window in &item.windows {
-            rows = rows.child(limit_row(window, p, now));
+            body = body.child(limit_row(window, p, now));
         }
-        let cards = item
+
+        let mut cards = item
             .reset_cards
             .iter()
             .filter(|card| !card.is_expired(now))
             .cloned()
             .collect::<Vec<_>>();
+        cards.sort_by_key(|card| card.expires_at);
         if !cards.is_empty() {
-            let mut card_rows = v_flex().w_full().gap_2().child(
-                div()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(t!("limits.reset_title")),
-            );
-            for (index, card) in cards.iter().enumerate() {
-                card_rows = card_rows.child(reset_row(index, card, p, now));
-            }
-            rows = rows.child(card_rows);
+            body = body.child(reset_cards_section(&cards, p, now));
         }
+
         if item.authorization_required {
-            rows = rows.child(
+            body = body.child(
                 h_flex()
+                    .w_full()
+                    .mt(px(2.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(p.border.opacity(0.75))
+                    .bg(p.background)
                     .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_xs()
                             .text_color(p.muted_foreground)
                             .child(t!("panel.zcode_hint")),
@@ -627,34 +662,67 @@ impl MenuBarPanel {
                     ),
             );
         }
-        h_flex()
+
+        v_flex()
             .w_full()
-            .items_start()
-            .gap_3()
-            .child(provider_logo(item.provider, 22.0))
+            .rounded_xl()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.tiles)
+            .px(px(PANEL_CARD_PADDING_X))
+            .py(px(12.0))
+            .gap(px(10.0))
             .child(
-                v_flex()
-                    .min_w(px(0.0))
-                    .flex_1()
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
                         h_flex()
-                            .items_baseline()
+                            .min_w(px(0.0))
+                            .items_center()
                             .gap_2()
+                            .child(provider_logo(item.provider, 20.0))
                             .child(
                                 div()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.foreground)
                                     .child(item.provider.display_name()),
                             )
                             .when_some(plan, |this, plan| {
                                 this.child(
-                                    div().text_xs().text_color(p.muted_foreground).child(plan),
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_md()
+                                        .bg(p.muted)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.muted_foreground)
+                                        .child(plan),
                                 )
                             }),
                     )
-                    .child(rows),
+                    .when(item.stale, |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(p.warning.opacity(0.14))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.warning)
+                                .child(t!("limits.cached")),
+                        )
+                    }),
             )
+            .child(body)
             .into_any_element()
     }
 
@@ -669,9 +737,9 @@ impl MenuBarPanel {
         let today = Local::now().date_naive();
         let start = today
             - Duration::days(i64::from(today.weekday().num_days_from_sunday()))
-            - Duration::days((HEATMAP_WEEKS - 1) * 7);
+            - Duration::days((PANEL_HEATMAP_WEEKS - 1) * 7);
         let mut month_grid = h_flex().gap(px(gap));
-        for week in 0..HEATMAP_WEEKS {
+        for week in 0..PANEL_HEATMAP_WEEKS {
             let week_start = start + Duration::days(week * 7);
             let month = if week == 0 {
                 (week_start.day() <= 14).then_some(week_start.month())
@@ -720,7 +788,13 @@ impl MenuBarPanel {
         }
         v_flex()
             .w_full()
-            .gap_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.tiles)
+            .px(px(PANEL_CARD_PADDING_X))
+            .py(px(12.0))
+            .gap(px(10.0))
             .child(
                 h_flex()
                     .items_baseline()
@@ -729,6 +803,7 @@ impl MenuBarPanel {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
                             .child(t!("panel.activity")),
                     )
                     .child(
@@ -743,8 +818,9 @@ impl MenuBarPanel {
             )
             .child(
                 v_flex()
+                    .w_full()
                     .gap(px(gap))
-                    .items_end()
+                    .items_center()
                     .child(
                         h_flex()
                             .gap(px(gap))
@@ -770,7 +846,7 @@ impl MenuBarPanel {
                     .child(t!("overview.heatmap_less"))
                     .children((0..5).map(|level| {
                         div()
-                            .size(px(12.0))
+                            .size(px(11.0))
                             .rounded_sm()
                             .bg(heatmap_level_color(level, p))
                     }))
@@ -807,105 +883,140 @@ impl MenuBarPanel {
         ];
         let selected = self.trend_range;
 
-        let chart = div()
-            .id("panel-trend-chart")
-            .relative()
-            .w_full()
-            .h(px(150.0))
-            .child(
-                v_flex()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .h(px(132.0))
-                    .w(px(56.0))
-                    .justify_between()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(compact_tokens(max))
-                    .child(compact_tokens(max / 2))
-                    .child("0"),
-            )
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let plot = Bounds {
-                            origin: point(bounds.origin.x + px(60.0), bounds.origin.y),
-                            size: size(bounds.size.width - px(60.0), px(132.0)),
+        let plot_height = 120.0_f32;
+        let label_size = px(11.0);
+        let label_height = px(14.0);
+        let label_color = p.muted_foreground;
+        let chart = div().id("panel-trend-chart").w_full().h(px(150.0)).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    // The plot spans the whole width. Scale labels sit just
+                    // above their dashed gridlines at the right edge, and the
+                    // first and last bucket labels sit under the baseline.
+                    let plot = Bounds {
+                        origin: point(bounds.origin.x, bounds.origin.y + px(14.0)),
+                        size: size(bounds.size.width, px(plot_height)),
+                    };
+                    let baseline = plot.origin.y + px(plot_height);
+                    let font = window.text_style().font();
+                    let paint_label = |text: &str,
+                                       x: Pixels,
+                                       top: Pixels,
+                                       align: TextAlign,
+                                       window: &mut Window,
+                                       cx: &mut App| {
+                        let text: SharedString = text.to_owned().into();
+                        let run = TextRun {
+                            len: text.len(),
+                            font: font.clone(),
+                            color: label_color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
                         };
-                        for fraction in [0.0, 0.5, 1.0] {
-                            let y = plot.origin.y + px(132.0 * fraction);
+                        let line = window
+                            .text_system()
+                            .shape_line(text, label_size, &[run], None);
+                        let origin = match align {
+                            TextAlign::Right => point(x - line.width(), top),
+                            _ => point(x, top),
+                        };
+                        let _ = line.paint(origin, label_height, align, None, window, cx);
+                    };
+                    for fraction in [1.0_f64, 0.5, 0.0] {
+                        let y = baseline - px(plot_height * fraction as f32);
+                        let mut x = plot.origin.x;
+                        while x < plot.origin.x + plot.size.width {
+                            let dash = (plot.size.width - (x - plot.origin.x)).min(px(3.0));
                             window.paint_quad(gpui::fill(
                                 Bounds {
-                                    origin: point(plot.origin.x, y),
-                                    size: size(plot.size.width, px(1.0)),
+                                    origin: point(x, y),
+                                    size: size(dash, px(1.0)),
                                 },
                                 grid,
                             ));
+                            x += px(6.0);
                         }
-                        if points == 0 {
-                            return;
-                        }
-                        let step = if points > 1 {
-                            plot.size.width / (points - 1) as f32
-                        } else {
-                            plot.size.width
-                        };
-                        let curve = series
-                            .iter()
-                            .enumerate()
-                            .map(|(index, entry)| {
-                                point(
-                                    plot.origin.x + step * index as f32,
-                                    plot.origin.y
-                                        + px(
-                                            132.0 * (1.0 - entry.tokens as f32 / max.max(1) as f32)
-                                        ),
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        let baseline = plot.origin.y + px(132.0);
-                        if let Ok(area) = trend_path(&curve, Some(baseline)) {
-                            window.paint_path(area, fill_color);
-                        }
-                        // The line is a thin band: GPUI paints filled paths
-                        // only, so stroke it as the area between two curves
-                        // offset by a pixel.
-                        let upper = curve
-                            .iter()
-                            .map(|p| point(p.x, p.y - px(1.0)))
-                            .collect::<Vec<_>>();
-                        let lower = curve
-                            .iter()
-                            .rev()
-                            .map(|p| point(p.x, p.y + px(1.0)))
-                            .collect::<Vec<_>>();
-                        let mut band = upper;
-                        band.extend(lower);
-                        if let Ok(band) = trend_path(&band, None) {
-                            window.paint_path(band, line);
-                        }
-                    },
-                )
-                .size_full(),
+                        let label = compact_tokens((max as f64 * fraction) as u64);
+                        paint_label(
+                            &label,
+                            plot.origin.x + plot.size.width,
+                            y - label_height - px(2.0),
+                            TextAlign::Right,
+                            window,
+                            cx,
+                        );
+                    }
+                    paint_label(
+                        &first,
+                        plot.origin.x,
+                        baseline + px(3.0),
+                        TextAlign::Left,
+                        window,
+                        cx,
+                    );
+                    paint_label(
+                        &last,
+                        plot.origin.x + plot.size.width,
+                        baseline + px(3.0),
+                        TextAlign::Right,
+                        window,
+                        cx,
+                    );
+                    if points == 0 {
+                        return;
+                    }
+                    let step = if points > 1 {
+                        plot.size.width / (points - 1) as f32
+                    } else {
+                        plot.size.width
+                    };
+                    let curve = series
+                        .iter()
+                        .enumerate()
+                        .map(|(index, entry)| {
+                            point(
+                                plot.origin.x + step * index as f32,
+                                baseline
+                                    - px(plot_height * entry.tokens as f64 as f32
+                                        / max.max(1) as f64 as f32),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if let Ok(area) = trend_path(&curve, Some(baseline)) {
+                        window.paint_path(area, fill_color);
+                    }
+                    // The line is a thin band: GPUI paints filled paths
+                    // only, so stroke it as the area between two curves
+                    // offset by a pixel.
+                    let upper = curve
+                        .iter()
+                        .map(|p| point(p.x, p.y - px(1.0)))
+                        .collect::<Vec<_>>();
+                    let lower = curve
+                        .iter()
+                        .rev()
+                        .map(|p| point(p.x, p.y + px(1.0)))
+                        .collect::<Vec<_>>();
+                    let mut band = upper;
+                    band.extend(lower);
+                    if let Ok(band) = trend_path(&band, None) {
+                        window.paint_path(band, line);
+                    }
+                },
             )
-            .child(
-                h_flex()
-                    .absolute()
-                    .bottom_0()
-                    .left(px(60.0))
-                    .right_0()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(first)
-                    .child(last),
-            );
-
+            .size_full(),
+        );
         v_flex()
             .w_full()
-            .gap_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.tiles)
+            .px(px(PANEL_CARD_PADDING_X))
+            .py(px(12.0))
+            .gap(px(10.0))
             .child(
                 h_flex()
                     .items_center()
@@ -914,6 +1025,7 @@ impl MenuBarPanel {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
                             .child(t!("panel.trend")),
                     )
                     .child(
@@ -921,7 +1033,9 @@ impl MenuBarPanel {
                             .id("panel-trend-range")
                             .p(px(2.0))
                             .rounded_md()
-                            .bg(p.muted)
+                            .border_1()
+                            .border_color(p.border.opacity(0.6))
+                            .bg(p.background)
                             .children(ranges.into_iter().map(|range| {
                                 div()
                                     .id(("panel-trend-range", range as usize))
@@ -931,7 +1045,7 @@ impl MenuBarPanel {
                                     .text_xs()
                                     .cursor_pointer()
                                     .when(range == selected, |this| {
-                                        this.bg(p.popover)
+                                        this.bg(p.tiles)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
                                     })
@@ -958,13 +1072,15 @@ impl MenuBarPanel {
             .flex_shrink_0()
             .items_center()
             .justify_between()
-            .px(px(20.0))
-            .py(px(12.0))
+            .px(px(16.0))
+            .py(px(10.0))
             .border_t_1()
             .border_color(p.border)
+            .bg(p.tiles)
             .child(
                 Button::new("panel-open")
                     .ghost()
+                    .small()
                     .icon(IconName::LayoutDashboard)
                     .label(t!("panel.open").to_string())
                     .on_click(|_, window, cx| {
@@ -976,6 +1092,7 @@ impl MenuBarPanel {
             .child(
                 Button::new("panel-quit")
                     .ghost()
+                    .small()
                     .icon(IconName::Close)
                     .label(t!("panel.quit").to_string())
                     .on_click(|_, _, cx| cx.quit()),
@@ -1020,13 +1137,31 @@ fn trend_path(
 }
 
 fn limit_row(window: &LimitWindow, p: Palette, now: DateTime<Utc>) -> gpui::AnyElement {
-    let ratio = (window.used_percent / 100.0).clamp(0.0, 1.0) as f32;
-    let color = if window.quota_exceeded || window.used_percent >= 90.0 {
+    let ratio = if window.usage_known {
+        (window.used_percent / 100.0).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let bar_color = if window.quota_exceeded || window.used_percent >= 90.0 {
         p.danger
     } else if window.used_percent >= 75.0 {
         p.warning
     } else {
         p.link
+    };
+    let percent_color = if !window.usage_known {
+        p.muted_foreground
+    } else if window.quota_exceeded || window.used_percent >= 90.0 {
+        p.danger
+    } else if window.used_percent >= 75.0 {
+        p.warning
+    } else {
+        p.foreground
+    };
+    let percent_text = if window.usage_known {
+        format!("{}%", window.used_percent.round() as i64)
+    } else {
+        "—".to_string()
     };
     let reset = window.reset_at.map(|reset| relative_duration(reset, now));
     h_flex()
@@ -1035,10 +1170,11 @@ fn limit_row(window: &LimitWindow, p: Palette, now: DateTime<Utc>) -> gpui::AnyE
         .gap_2()
         .child(
             div()
-                .w(px(60.0))
+                .w(px(58.0))
                 .flex_shrink_0()
                 .truncate()
-                .text_sm()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(p.muted_foreground)
                 .child(compact_window_label(&window.key)),
         )
@@ -1050,22 +1186,30 @@ fn limit_row(window: &LimitWindow, p: Palette, now: DateTime<Utc>) -> gpui::AnyE
                 .overflow_hidden()
                 .rounded_full()
                 .bg(p.muted)
-                .child(div().h_full().w(relative(ratio)).rounded_full().bg(color)),
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio))
+                        .rounded_full()
+                        .bg(bar_color),
+                ),
         )
         .child(
             div()
-                .w(px(40.0))
+                .w(px(38.0))
                 .flex_shrink_0()
                 .text_right()
-                .text_sm()
+                .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.foreground)
-                .child(format!("{}%", window.used_percent.round() as i64)),
+                .text_color(percent_color)
+                .child(percent_text),
         )
         .child(
             div()
+                .w(px(82.0))
                 .flex_shrink_0()
                 .whitespace_nowrap()
+                .truncate()
                 .text_right()
                 .text_xs()
                 .text_color(p.muted_foreground)
@@ -1074,43 +1218,111 @@ fn limit_row(window: &LimitWindow, p: Palette, now: DateTime<Utc>) -> gpui::AnyE
         .into_any_element()
 }
 
-fn reset_row(index: usize, card: &ResetCredit, p: Palette, now: DateTime<Utc>) -> gpui::AnyElement {
+fn reset_cards_section(cards: &[ResetCredit], p: Palette, now: DateTime<Utc>) -> gpui::AnyElement {
+    let mut grid = v_flex().w_full().gap(px(6.0));
+    for (pair_index, pair) in cards.chunks(2).enumerate() {
+        let mut row = h_flex().w_full().gap(px(6.0));
+        for (offset, card) in pair.iter().enumerate() {
+            row = row.child(reset_card_chip(pair_index * 2 + offset, card, p, now));
+        }
+        if pair.len() == 1 && cards.len() > 1 {
+            row = row.child(div().flex_1().min_w(px(0.0)));
+        }
+        grid = grid.child(row);
+    }
+
+    v_flex()
+        .w_full()
+        .mt(px(2.0))
+        .pt(px(8.0))
+        .border_t_1()
+        .border_color(p.border.opacity(0.6))
+        .gap(px(6.0))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .child(t!("limits.reset_title")),
+                )
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(0.5))
+                        .rounded_full()
+                        .bg(p.muted)
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(cards.len().to_string()),
+                ),
+        )
+        .child(grid)
+        .into_any_element()
+}
+
+fn reset_card_chip(
+    index: usize,
+    card: &ResetCredit,
+    p: Palette,
+    now: DateTime<Utc>,
+) -> gpui::AnyElement {
     let expires = card
         .expires_at
         .with_timezone(&Local)
         .format("%-m/%d %H:%M")
         .to_string();
     let ratio = card.remaining_ratio(now).unwrap_or(1.0) as f32;
-    h_flex()
-        .w_full()
-        .items_center()
-        .gap_2()
+    v_flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded_lg()
+        .border_1()
+        .border_color(p.border.opacity(0.65))
+        .bg(p.background)
+        .gap(px(5.0))
         .child(
-            div()
-                .w(px(60.0))
-                .flex_shrink_0()
-                .text_sm()
-                .text_color(p.muted_foreground)
-                .child(format!("{} {}", t!("limits.reset_card"), index + 1)),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(format!("{} {}", t!("limits.reset_card"), index + 1)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(p.foreground.opacity(0.85))
+                        .child(expires),
+                ),
         )
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.0))
-                .h(px(6.0))
+                .w_full()
+                .h(px(4.0))
                 .overflow_hidden()
                 .rounded_full()
                 .bg(p.muted)
-                .child(div().h_full().w(relative(ratio)).rounded_full().bg(p.link)),
-        )
-        .child(
-            div()
-                .w(px(84.0))
-                .flex_shrink_0()
-                .text_right()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(expires),
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio))
+                        .rounded_full()
+                        .bg(p.muted_foreground.opacity(0.65)),
+                ),
         )
         .into_any_element()
 }
@@ -1121,7 +1333,7 @@ impl Render for MenuBarPanel {
         let (limits, refreshing) = self.limit_store.read_with(cx, |store, _| {
             (store.snapshot().clone(), store.refreshing())
         });
-        let surface = p.popover;
+        let surface = p.background;
         let border = p.border;
         let arrow_x = self.arrow_x;
 
@@ -1155,8 +1367,9 @@ impl Render for MenuBarPanel {
                                     .child(
                                         v_flex()
                                             .w_full()
-                                            .p_5()
-                                            .gap_5()
+                                            .px(px(PANEL_BODY_PADDING_X))
+                                            .py(px(14.0))
+                                            .gap(px(14.0))
                                             .child(self.render_header(refreshing, p, cx))
                                             .child(self.render_cards(p))
                                             .child(self.render_limits(&limits, refreshing, p, cx))
@@ -1289,7 +1502,7 @@ mod tests {
             )
         });
         let now = Utc::now();
-        let reset_at = Some(now + Duration::hours(3));
+        let reset_at = now + Duration::hours(3);
         let limits = LimitsSnapshot {
             fetched_at: Some(now),
             providers: vec![ProviderLimits {
@@ -1303,7 +1516,7 @@ mod tests {
                 reset_cards: (0..3)
                     .map(|index| ResetCredit {
                         granted_at: Some(now - Duration::days(1)),
-                        expires_at: now + Duration::days(2 + index),
+                        expires_at: reset_at + Duration::days(index),
                         title: String::new(),
                     })
                     .collect(),
@@ -1352,6 +1565,17 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_fills_the_panel_content_width() {
+        let content = PANEL_WIDTH - PANEL_BODY_PADDING_X * 2.0 - PANEL_CARD_PADDING_X * 2.0;
+        let weekday_column = 18.0 + HEATMAP_GAP;
+        let grid = PANEL_HEATMAP_WEEKS as f32 * HEATMAP_CELL
+            + (PANEL_HEATMAP_WEEKS - 1) as f32 * HEATMAP_GAP;
+        let total = weekday_column + grid;
+        assert!(total <= content, "{total} exceeds {content}");
+        assert!(total >= content - 40.0, "{total} leaves the row unfilled");
+    }
+
+    #[test]
     fn averages_and_active_days_follow_the_recorded_history() {
         let today = Local::now().date_naive();
         let mut data = PanelData::default();
@@ -1360,5 +1584,9 @@ mod tests {
         data.daily = vec![day(&today.format("%Y-%m-%d").to_string(), 1_000)];
         assert_eq!(data.active_days(7), 1);
         assert_eq!(data.daily_average(), 3_000_000);
+        let ten_days_span = today - Duration::days(9);
+        data.daily
+            .push(day(&ten_days_span.format("%Y-%m-%d").to_string(), 1_000));
+        assert_eq!(data.daily_average(), 300_000);
     }
 }

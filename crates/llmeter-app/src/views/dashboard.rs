@@ -1616,6 +1616,7 @@ pub(crate) struct HeatmapView {
     cells: Rc<Vec<HeatmapCell>>,
     colors: [Hsla; 5],
     hover: Option<usize>,
+    weeks: i64,
 }
 
 impl Default for HeatmapView {
@@ -1624,11 +1625,19 @@ impl Default for HeatmapView {
             cells: Rc::new(Vec::new()),
             colors: [gpui::black(); 5],
             hover: None,
+            weeks: HEATMAP_WEEKS,
         }
     }
 }
 
 impl HeatmapView {
+    /// Shows `weeks` columns instead of the dashboard default; the cells
+    /// must be built with the same count.
+    pub(crate) fn with_weeks(mut self, weeks: i64) -> Self {
+        self.weeks = weeks;
+        self
+    }
+
     pub(crate) fn sync(
         &mut self,
         cells: Rc<Vec<HeatmapCell>>,
@@ -1653,7 +1662,8 @@ impl Render for HeatmapView {
     fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cell = HEATMAP_CELL;
         let gap = HEATMAP_GAP;
-        let width = px(HEATMAP_WEEKS as f32 * cell + (HEATMAP_WEEKS - 1) as f32 * gap);
+        let weeks = self.weeks;
+        let width = px(weeks as f32 * cell + (weeks - 1) as f32 * gap);
         let height = px(7.0 * cell + 6.0 * gap);
         let colors = self.colors;
         let levels = self.cells.iter().map(|item| item.level).collect::<Vec<_>>();
@@ -1675,8 +1685,9 @@ impl Render for HeatmapView {
                         move |bounds, _, _| grid_bounds.set(bounds)
                     },
                     move |bounds, _, window, _| {
-                        let hovered = heatmap_hit_index(window.mouse_position(), bounds, cell, gap)
-                            .filter(|index| *index < levels.len());
+                        let hovered =
+                            heatmap_hit_index(window.mouse_position(), bounds, cell, gap, weeks)
+                                .filter(|index| *index < levels.len());
                         for (index, level) in levels.iter().copied().enumerate() {
                             let week = (index / 7) as f32;
                             let weekday = (index % 7) as f32;
@@ -1706,8 +1717,9 @@ impl Render for HeatmapView {
             .on_mouse_move(cx.listener({
                 let grid_bounds = grid_bounds.clone();
                 move |this, event: &MouseMoveEvent, _, cx| {
-                    let next = heatmap_hit_index(event.position, grid_bounds.get(), cell, gap)
-                        .filter(|index| *index < this.cells.len());
+                    let next =
+                        heatmap_hit_index(event.position, grid_bounds.get(), cell, gap, weeks)
+                            .filter(|index| *index < this.cells.len());
                     if this.hover != next {
                         this.hover = next;
                         cx.notify();
@@ -1754,6 +1766,7 @@ fn heatmap_hit_index(
     bounds: Bounds<gpui::Pixels>,
     cell: f32,
     gap: f32,
+    weeks: i64,
 ) -> Option<usize> {
     if !bounds.contains(&position) {
         return None;
@@ -1768,7 +1781,7 @@ fn heatmap_hit_index(
     }
     let week = week as i64;
     let weekday = weekday as i64;
-    if week >= HEATMAP_WEEKS || weekday >= 7 {
+    if week >= weeks || weekday >= 7 {
         return None;
     }
     let x_in_cell = local_x - week as f32 * stride;
@@ -1779,17 +1792,18 @@ fn heatmap_hit_index(
     Some((week * 7 + weekday) as usize)
 }
 
-/// Builds the 20×7 grid cells for the weeks ending today. Depends only on the
-/// snapshot heatmap aggregates and the calendar day, so callers cache the
+/// Builds the `weeks`×7 grid cells for the weeks ending today. Depends only on
+/// the snapshot heatmap aggregates and the calendar day, so callers cache the
 /// result instead of rebuilding it during render.
 pub(crate) fn build_heatmap_cells(
     daily: &[llmeter_storage::DailyUsage],
     model_usage: &[DailyModelUsage],
     today: NaiveDate,
+    weeks: i64,
 ) -> Vec<HeatmapCell> {
     let current_week_start =
         today - Duration::days(i64::from(today.weekday().num_days_from_sunday()));
-    let start = current_week_start - Duration::days((HEATMAP_WEEKS - 1) * 7);
+    let start = current_week_start - Duration::days((weeks - 1) * 7);
 
     let totals = daily
         .iter()
@@ -1809,8 +1823,8 @@ pub(crate) fn build_heatmap_cells(
         }
     }
 
-    let mut values = Vec::with_capacity((HEATMAP_WEEKS * 7) as usize);
-    for week in 0..HEATMAP_WEEKS {
+    let mut values = Vec::with_capacity((weeks * 7) as usize);
+    for week in 0..weeks {
         for weekday in 0..7 {
             let date = start + Duration::days(week * 7 + weekday);
             if date > today {
@@ -2304,23 +2318,53 @@ mod tests {
     fn heatmap_hit_index_maps_cells_and_skips_gaps() {
         let bounds = grid_bounds();
         assert_eq!(
-            heatmap_hit_index(point(px(10.0), px(20.0)), bounds, HEATMAP_CELL, HEATMAP_GAP),
+            heatmap_hit_index(
+                point(px(10.0), px(20.0)),
+                bounds,
+                HEATMAP_CELL,
+                HEATMAP_GAP,
+                HEATMAP_WEEKS
+            ),
             Some(0)
         );
         assert_eq!(
-            heatmap_hit_index(point(px(21.0), px(31.0)), bounds, HEATMAP_CELL, HEATMAP_GAP),
+            heatmap_hit_index(
+                point(px(21.0), px(31.0)),
+                bounds,
+                HEATMAP_CELL,
+                HEATMAP_GAP,
+                HEATMAP_WEEKS
+            ),
             Some(0)
         );
         assert_eq!(
-            heatmap_hit_index(point(px(23.0), px(20.0)), bounds, HEATMAP_CELL, HEATMAP_GAP),
+            heatmap_hit_index(
+                point(px(23.0), px(20.0)),
+                bounds,
+                HEATMAP_CELL,
+                HEATMAP_GAP,
+                HEATMAP_WEEKS
+            ),
             None
         );
         assert_eq!(
-            heatmap_hit_index(point(px(25.0), px(20.0)), bounds, HEATMAP_CELL, HEATMAP_GAP),
+            heatmap_hit_index(
+                point(px(25.0), px(20.0)),
+                bounds,
+                HEATMAP_CELL,
+                HEATMAP_GAP,
+                HEATMAP_WEEKS
+            ),
             Some(7)
         );
         assert_eq!(
-            heatmap_hit_index(point(px(9.0), px(20.0)), bounds, HEATMAP_CELL, HEATMAP_GAP),
+            heatmap_hit_index(
+                point(px(9.0), px(20.0)),
+                bounds,
+                HEATMAP_CELL,
+                HEATMAP_GAP,
+                HEATMAP_WEEKS
+            ),
             None
         );
     }
