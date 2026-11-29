@@ -467,10 +467,13 @@ mod tests {
         });
 
         let now = Utc::now();
-        let reset_at = Some(now + ChronoDuration::hours(1));
+        let reset_at = now + ChronoDuration::hours(1);
         store.update(cx, |store, cx| {
             store.set_alerts_enabled(true);
-            store.apply(LimitUpdate::All(live(&[("five_hour", 10.0, reset_at)])), cx);
+            store.apply(
+                LimitUpdate::All(live(&[("five_hour", 10.0, Some(reset_at))])),
+                cx,
+            );
         });
         cx.update(|cx| {
             assert_eq!(store.read(cx).snapshot().providers.len(), 1);
@@ -479,7 +482,10 @@ mod tests {
         });
 
         store.update(cx, |store, cx| {
-            store.apply(LimitUpdate::All(live(&[("five_hour", 88.0, reset_at)])), cx);
+            store.apply(
+                LimitUpdate::All(live(&[("five_hour", 88.0, Some(reset_at))])),
+                cx,
+            );
         });
         let alerts = cx.update(|cx| {
             let events = &recorder.read(cx).events;
@@ -506,7 +512,7 @@ mod tests {
             alerts[0].body(now),
             t!(
                 "alerts.resets_in",
-                time = relative_duration(reset_at.unwrap(), now).as_str()
+                time = relative_duration(reset_at, now).as_str()
             )
             .to_string()
         );
@@ -515,7 +521,7 @@ mod tests {
         store.update(cx, |store, cx| {
             store.set_alerts_enabled(false);
             store.apply(
-                LimitUpdate::All(live(&[("five_hour", 100.0, reset_at)])),
+                LimitUpdate::All(live(&[("five_hour", 100.0, Some(reset_at))])),
                 cx,
             );
         });

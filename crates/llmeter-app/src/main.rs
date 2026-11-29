@@ -86,7 +86,7 @@ fn main() -> Result<()> {
     let application = gpui_platform::application().with_assets(assets::Assets);
     // Clicking the Dock icon brings the window back instead of doing
     // nothing while the app is resident in the menu bar.
-    application.on_reopen(|cx| shell::AppShell::reopen(cx));
+    application.on_reopen(shell::AppShell::reopen);
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
         shell::AppShell::init(cx, collector);

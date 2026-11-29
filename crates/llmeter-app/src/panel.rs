@@ -269,7 +269,7 @@ pub(crate) fn trend_series(
 }
 
 fn minus_months(date: NaiveDate, months: u32) -> NaiveDate {
-    let total = i32::from(date.year()) * 12 + date.month0() as i32 - months as i32;
+    let total = date.year() * 12 + date.month0() as i32 - months as i32;
     let year = total.div_euclid(12);
     let month = total.rem_euclid(12) as u32 + 1;
     NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(date)
