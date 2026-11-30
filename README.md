@@ -120,7 +120,10 @@ the 7-day, 30-day and all-time totals, every connected account's limit
 windows and reset cards, the activity heatmap and a token trend by day, week,
 month or cumulative. **Open dashboard** brings the window back after it has
 been closed; the app keeps running in the background and quits from **Quit**
-(or ⌘Q). While no window is open, today's totals are refreshed every minute
+(or ⌘Q). Only one LLMeter process collects into the database: launching the
+app again (Finder, Dock or `llmeter open`) only brings the window of the
+running instance back, and `llmeter rescan` refuses to run while the app is
+open. While no window is open, today's totals are refreshed every minute
 and limits every 10 minutes so that a macOS notification can fire when a
 window reaches 80% used, is exhausted, or resets; the same event also appears
 as a toast inside the app. Both behaviours are switched on under

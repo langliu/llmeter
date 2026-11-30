@@ -24,6 +24,7 @@ use crate::{
     limit_store::LimitStore,
     menu_bar::{MenuBar, MenuCommand, PanelAnchor, StatusLine},
     panel::{MenuBarPanel, PANEL_HEIGHT, PANEL_WIDTH, PanelData},
+    single_instance::Instance,
     state::local_midnight,
     views::dashboard::DashboardPage,
 };
@@ -34,6 +35,9 @@ pub(crate) const MENU_BAR_SETTING: &str = "menu_bar";
 /// How often the resident shell recomputes today's total for the status item
 /// while no window is open.
 const RESIDENT_TICK: Duration = Duration::from_secs(60);
+
+/// How often the shell checks whether another process asked for the window.
+const INSTANCE_TICK: Duration = Duration::from_millis(250);
 
 /// Notification tags raised by the limit store all start with this.
 const LIMIT_ALERT_TAG_PREFIX: &str = "limit-";
@@ -99,13 +103,16 @@ pub struct AppShell {
     menu_bar_enabled: bool,
     content: StatusLine,
     panel: Option<WindowHandle<MenuBarPanel>>,
+    // Dropping the lock releases the data directory for the next process.
+    _instance: Option<Instance>,
     _window_closed: Subscription,
     _resident_task: Task<()>,
+    _instance_task: Task<()>,
 }
 
 impl AppShell {
     /// Starts the process-wide services. Call once from `main`.
-    pub(crate) fn init(cx: &mut App, collector: Collector) {
+    pub(crate) fn init(cx: &mut App, collector: Collector, instance: Option<Instance>) {
         cx.set_app_identity("io.github.langliu.llmeter", "LLMeter");
         if !cfg!(test) {
             collector.start_background();
@@ -144,6 +151,7 @@ impl AppShell {
 
         let shell = cx.new(|cx| {
             let _resident_task = Self::spawn_resident_timer(cx);
+            let _instance_task = Self::spawn_instance_listener(cx);
             Self {
                 collector,
                 limits,
@@ -151,12 +159,38 @@ impl AppShell {
                 menu_bar_enabled,
                 content: StatusLine::default(),
                 panel: None,
+                _instance: instance,
                 _window_closed,
                 _resident_task,
+                _instance_task,
             }
         });
         shell.update(cx, |shell, cx| shell.refresh_today(cx));
         cx.set_global(AppShellGlobal(shell));
+    }
+
+    /// Answers other processes that asked for the window while this one is
+    /// resident.
+    fn spawn_instance_listener(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(INSTANCE_TICK).await;
+                if this
+                    .update(cx, |shell, cx| {
+                        if shell.instance_requests() > 0 {
+                            shell.open_window(None, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn instance_requests(&self) -> usize {
+        self._instance.as_ref().map_or(0, Instance::poll)
     }
 
     /// Dock icon click (`on_reopen`): bring the window back if it was closed.
@@ -399,8 +433,13 @@ fn window_options(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
-    use crate::limit_store::LIMIT_ALERTS_SETTING;
+    use crate::{
+        limit_store::LIMIT_ALERTS_SETTING,
+        single_instance::{Acquire, Instance, notify_owner},
+    };
 
     #[test]
     fn feature_switches_default_on_and_accept_common_truthy_values() {
@@ -418,7 +457,7 @@ mod tests {
     fn shell_tracks_menu_bar_switch_and_today_line(cx: &mut TestAppContext) {
         let database = Database::open_in_memory().expect("in-memory database");
         let collector = Collector::new(database);
-        cx.update(|cx| AppShell::init(cx, collector));
+        cx.update(|cx| AppShell::init(cx, collector, None));
         let shell = cx.update(|cx| cx.global::<AppShellGlobal>().0.clone());
         // Off the main thread (tests) the status item itself stays absent,
         // but the switch and the content model still track state.
@@ -431,6 +470,34 @@ mod tests {
             assert_eq!(shell.content.tokens, "12.3K");
             assert_eq!(shell.content.cost.as_deref(), Some("$1.20"));
         });
+    }
+
+    #[gpui::test]
+    fn request_from_a_second_launch_opens_the_window(cx: &mut TestAppContext) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let data_dir = std::env::temp_dir().join(format!(
+            "llmeter-shell-instance-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let socket = data_dir.join("llmeter.sock");
+        let instance = match Instance::acquire(&data_dir).unwrap() {
+            Acquire::Owner(instance) => instance,
+            Acquire::AlreadyRunning => panic!("nothing else is running"),
+        };
+
+        let collector = Collector::new(Database::open_in_memory().unwrap());
+        cx.update(gpui_component::init);
+        cx.update(|cx| AppShell::init(cx, collector, Some(instance)));
+        assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+
+        assert!(notify_owner(&socket));
+        cx.executor().advance_clock(INSTANCE_TICK * 2);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+        std::fs::remove_dir_all(&data_dir).ok();
     }
 
     use gpui::TestAppContext;

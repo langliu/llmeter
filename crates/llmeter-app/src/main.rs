@@ -6,6 +6,7 @@ mod limit_store;
 mod menu_bar;
 mod panel;
 mod shell;
+mod single_instance;
 mod state;
 mod theme;
 mod views;
@@ -27,6 +28,15 @@ fn main() -> Result<()> {
         }
         CliCommand::FullRescan => {
             let data_dir = prepare_data_dir()?;
+            // A rescan rewrites every source while the resident app syncs the
+            // same files; two writers make the totals jump up and down.
+            if let single_instance::Acquire::AlreadyRunning =
+                single_instance::Instance::acquire(&data_dir)?
+            {
+                return Err(anyhow::anyhow!(
+                    "LLMeter is running; quit it before a full rescan"
+                ));
+            }
             let database = Database::open(data_dir.join("llmeter.db"))?;
             if let Err(error) =
                 llmeter_collector::pricing::refresh_pricing(data_dir.join("cache"), None)
@@ -80,6 +90,20 @@ fn main() -> Result<()> {
         .init();
 
     let data_dir = prepare_data_dir()?;
+    // The resident process owns the database. Launching again (Finder, Dock,
+    // `llmeter open`) only brings its window back instead of starting a
+    // second collector over the same files.
+    let instance = match single_instance::Instance::acquire(&data_dir) {
+        Ok(single_instance::Acquire::Owner(instance)) => Some(instance),
+        Ok(single_instance::Acquire::AlreadyRunning) => {
+            tracing::info!("LLMeter is already running; asking it to show its window");
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::warn!("could not claim the data directory: {error}");
+            None
+        }
+    };
     let database = Database::open(data_dir.join("llmeter.db"))?;
     let collector = Collector::new(database);
 
@@ -89,7 +113,7 @@ fn main() -> Result<()> {
     application.on_reopen(shell::AppShell::reopen);
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
-        shell::AppShell::init(cx, collector);
+        shell::AppShell::init(cx, collector, instance);
         let shell = cx.global::<shell::AppShellGlobal>().0.clone();
         shell.update(cx, |shell, cx| shell.open_window(None, cx));
     });
