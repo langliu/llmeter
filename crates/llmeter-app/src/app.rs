@@ -65,6 +65,14 @@ impl OverviewPeriod {
         }
     }
 
+    pub(crate) fn uses_half_hour_trend(self, custom: (NaiveDate, NaiveDate)) -> bool {
+        match self {
+            Self::Day => true,
+            Self::Custom => custom.0 == custom.1,
+            Self::Week | Self::Month | Self::AllTime => false,
+        }
+    }
+
     fn bounds(
         self,
         now: DateTime<Local>,
@@ -335,7 +343,15 @@ impl LLMeterView {
         } else {
             // Seed the first frame from indexed usage, without waiting for collection.
             let (start, end) = overview_period.bounds(now, overview_custom_range);
-            match UiSnapshot::load(&repository, now, start, end, SessionLoad::Count) {
+            let half_hourly = overview_period.uses_half_hour_trend(overview_custom_range);
+            match UiSnapshot::load(
+                &repository,
+                now,
+                start,
+                end,
+                half_hourly,
+                SessionLoad::Count,
+            ) {
                 Ok(snapshot) => {
                     if let Some(cache) = &dashboard_cache {
                         *cache.borrow_mut() = Some(snapshot.clone());
@@ -670,11 +686,12 @@ impl LLMeterView {
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
         self.overview_generation = self.overview_generation.wrapping_add(1);
         let generation = self.overview_generation;
+        let half_hourly = period.uses_half_hour_trend(custom);
         if cfg!(test) {
             let repository = UsageRepository::new(self.collector.engine().database().clone());
             let (start, end) = period.bounds(Local::now(), custom);
             let update = OverviewRangeUpdate {
-                range: OverviewRangeSnapshot::load(&repository, start, end)
+                range: OverviewRangeSnapshot::load(&repository, start, end, half_hourly)
                     .map_err(|error| format!("overview query failed: {error}")),
                 period,
                 custom_range: custom,
@@ -692,7 +709,7 @@ impl LLMeterView {
                 let repository = UsageRepository::new(collector.engine().database().clone());
                 let (start, end) = period.bounds(Local::now(), custom);
                 let _ = sender.send(OverviewRangeUpdate {
-                    range: OverviewRangeSnapshot::load(&repository, start, end)
+                    range: OverviewRangeSnapshot::load(&repository, start, end, half_hourly)
                         .map_err(|error| format!("overview query failed: {error}")),
                     period,
                     custom_range: custom,
@@ -1275,6 +1292,9 @@ impl LLMeterView {
         let now = Local::now();
         let (overview_start, overview_end) =
             self.overview_period.bounds(now, self.overview_custom_range);
+        let half_hourly = self
+            .overview_period
+            .uses_half_hour_trend(self.overview_custom_range);
         let load = move || {
             let repository = UsageRepository::new(collector.engine().database().clone());
             let (snapshot, load_error) = match UiSnapshot::load(
@@ -1282,6 +1302,7 @@ impl LLMeterView {
                 now,
                 overview_start,
                 overview_end,
+                half_hourly,
                 if refresh_session_count {
                     SessionLoad::Count
                 } else {
@@ -2709,6 +2730,58 @@ mod tests {
         assert_eq!(
             summary_after, summary_before,
             "scrolling overflowing model list must not also scroll the outer page"
+        );
+    }
+
+    #[gpui::test]
+    fn overview_day_trend_renders_48_half_hour_bars(cx: &mut TestAppContext) {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let next = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert!(OverviewPeriod::Day.uses_half_hour_trend((day, next)));
+        assert!(OverviewPeriod::Custom.uses_half_hour_trend((day, day)));
+        assert!(!OverviewPeriod::Custom.uses_half_hour_trend((day, next)));
+        assert!(!OverviewPeriod::Week.uses_half_hour_trend((day, day)));
+        assert!(!OverviewPeriod::Month.uses_half_hour_trend((day, day)));
+        assert!(!OverviewPeriod::AllTime.uses_half_hour_trend((day, day)));
+
+        let (view, cx) = setup_sessions_page(cx);
+        cx.simulate_resize(gpui::size(px(1100.0), px(760.0)));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.active_page = DashboardPage::Overview;
+                view.snapshot.overview_range.half_hourly = vec![
+                    llmeter_storage::HalfHourUsage {
+                        slot: 18,
+                        total_tokens: 500_000,
+                        estimated_cost_usd: Some(0.5),
+                    },
+                    llmeter_storage::HalfHourUsage {
+                        slot: 30,
+                        total_tokens: 1_000_000,
+                        estimated_cost_usd: Some(1.0),
+                    },
+                ];
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        let chart = cx.debug_bounds("trend-chart").expect("trend chart");
+        let bar0 = cx.debug_bounds("trend-bar-0").expect("first slot");
+        let bar18 = cx.debug_bounds("trend-bar-18").expect("half peak slot");
+        let bar30 = cx.debug_bounds("trend-bar-30").expect("peak slot");
+        let bar47 = cx.debug_bounds("trend-bar-47").expect("last slot");
+        assert!(cx.debug_bounds("trend-bar-48").is_none());
+        assert!(bar0.size.height <= px(4.0));
+        assert!(bar47.size.height <= px(4.0));
+        assert!(
+            bar30.size.height >= chart.size.height - px(2.0)
+                && bar30.size.height <= chart.size.height,
+            "peak half-hour bar should span chart height: bar={bar30:?}, chart={chart:?}"
+        );
+        assert!(
+            bar18.size.height > bar0.size.height && bar18.size.height < bar30.size.height,
+            "half-peak bar should scale between empty and peak: {bar18:?}"
         );
     }
 }

@@ -3,8 +3,8 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use llmeter_core::ProviderDetection;
 use llmeter_storage::{
-    DailyModelUsage, DailyUsage, DashboardQuery, ModelUsage, Overview, ProjectUsage, ProviderUsage,
-    SessionLoad, SessionSummary, UsageRepository,
+    DailyModelUsage, DailyUsage, DashboardQuery, HalfHourUsage, ModelUsage, Overview, ProjectUsage,
+    ProviderUsage, SessionLoad, SessionSummary, UsageRepository,
 };
 
 pub(crate) type DashboardCache = Rc<RefCell<Option<UiSnapshot>>>;
@@ -33,6 +33,7 @@ pub struct UiSnapshot {
 pub struct OverviewRangeSnapshot {
     pub overview: Overview,
     pub daily: Vec<DailyUsage>,
+    pub half_hourly: Vec<HalfHourUsage>,
     pub providers: Vec<ProviderUsage>,
     pub models: Vec<ModelUsage>,
 }
@@ -42,11 +43,18 @@ impl OverviewRangeSnapshot {
         repository: &UsageRepository,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
+        include_half_hourly: bool,
     ) -> Result<Self, llmeter_storage::StorageError> {
         let (overview, daily, providers, models) = repository.load_overview_range(start, end)?;
+        let half_hourly = if include_half_hourly {
+            repository.get_half_hour_usage(start, end)?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             overview,
             daily,
+            half_hourly,
             providers,
             models,
         })
@@ -81,6 +89,7 @@ impl UiSnapshot {
         now: DateTime<Local>,
         overview_start: DateTime<Utc>,
         overview_end: DateTime<Utc>,
+        include_half_hourly: bool,
         session_load: SessionLoad,
     ) -> Result<Self, llmeter_storage::StorageError> {
         let today_start = local_midnight(now.date_naive());
@@ -98,6 +107,11 @@ impl UiSnapshot {
             now_end,
             session_load,
         })?;
+        let overview_half_hourly = if include_half_hourly {
+            repository.get_half_hour_usage(overview_start, overview_end)?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             today_start: Some(today_start),
             today: data.today,
@@ -106,6 +120,7 @@ impl UiSnapshot {
             overview_range: OverviewRangeSnapshot {
                 overview: data.overview,
                 daily: data.overview_daily,
+                half_hourly: overview_half_hourly,
                 providers: data.overview_providers,
                 models: data.overview_models,
             },

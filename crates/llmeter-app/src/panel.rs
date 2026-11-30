@@ -18,7 +18,9 @@ use gpui_component::{
     h_flex, v_flex,
 };
 use llmeter_core::{LimitWindow, LimitsSnapshot, Provider, ProviderLimits};
-use llmeter_storage::{DailyModelUsage, DailyUsage, DashboardQuery, Overview, SessionLoad};
+use llmeter_storage::{
+    DailyModelUsage, DailyUsage, DashboardQuery, HalfHourUsage, Overview, SessionLoad,
+};
 use rust_i18n::t;
 
 use crate::currency::{DisplayCurrency, format_amount};
@@ -79,6 +81,8 @@ pub(crate) struct PanelData {
     pub heatmap_models: Vec<DailyModelUsage>,
     /// All-time daily totals, ascending by day.
     pub daily: Vec<DailyUsage>,
+    /// Today's local half-hour buckets (0..=47).
+    pub today_half_hourly: Vec<HalfHourUsage>,
     pub loaded_at: DateTime<Utc>,
 }
 
@@ -86,17 +90,20 @@ impl PanelData {
     pub(crate) fn load(
         repository: &llmeter_storage::UsageRepository,
     ) -> Result<Self, llmeter_storage::StorageError> {
+        let today_start = local_midnight(Local::now().date_naive());
         let now = Utc::now();
+        let now_end = now + Duration::seconds(1);
         let data = repository.load_dashboard(DashboardQuery {
-            today_start: local_midnight(Local::now().date_naive()),
+            today_start,
             seven_start: now - Duration::days(7),
             thirty_start: now - Duration::days(30),
             heatmap_start: now - Duration::days((PANEL_HEATMAP_WEEKS + 1) * 7),
             overview_start: DateTime::<Utc>::from_timestamp(0, 0).unwrap_or(now),
-            overview_end: now + Duration::seconds(1),
-            now_end: now + Duration::seconds(1),
+            overview_end: now_end,
+            now_end,
             session_load: SessionLoad::Skip,
         })?;
+        let today_half_hourly = repository.get_half_hour_usage(today_start, now_end)?;
         Ok(Self {
             today: data.today,
             seven_days: data.seven_days,
@@ -105,6 +112,7 @@ impl PanelData {
             heatmap_daily: data.heatmap_daily,
             heatmap_models: data.heatmap_models,
             daily: data.overview_daily,
+            today_half_hourly,
             loaded_at: now,
         })
     }
@@ -121,6 +129,7 @@ impl PanelData {
             && self.heatmap_daily == other.heatmap_daily
             && self.heatmap_models == other.heatmap_models
             && self.daily == other.daily
+            && self.today_half_hourly == other.today_half_hourly
     }
 
     /// The recorded day -> tokens map for all-time history.
@@ -136,17 +145,17 @@ impl PanelData {
     }
 }
 
-/// Trend granularities.
+/// Trend periods matching the dashboard overview (`Day`, `Week`, `Month`, `Total`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TrendRange {
-    /// The last thirty days.
+    /// Today broken into 48 half-hour buckets (`00:00`-`24:00`).
     #[default]
     Day,
-    /// The last twenty-six weeks.
+    /// This calendar week (Monday through today), daily.
     Week,
-    /// The last twelve months.
+    /// This calendar month (1st through today), daily.
     Month,
-    /// Cumulative since the first record.
+    /// All recorded history (first active day through today), daily.
     Total,
 }
 
@@ -176,98 +185,77 @@ pub(crate) fn trend_series(
     today: NaiveDate,
 ) -> Vec<TrendPoint> {
     let by_day = data.by_day();
-    trend_series_from_map(&by_day, range, today)
+    trend_series_from_data(&data.today_half_hourly, &by_day, range, today)
 }
 
-fn trend_series_from_map(
+fn trend_series_from_data(
+    today_half_hourly: &[HalfHourUsage],
     by_day: &HashMap<NaiveDate, u64>,
     range: TrendRange,
     today: NaiveDate,
 ) -> Vec<TrendPoint> {
     match range {
-        TrendRange::Day => (0..30)
-            .rev()
-            .map(|back| {
-                let day = today - Duration::days(back);
-                TrendPoint {
-                    label: day.format("%-m/%-d").to_string(),
-                    tokens: by_day.get(&day).copied().unwrap_or(0),
+        TrendRange::Day => {
+            let mut slots = [0u64; 48];
+            for entry in today_half_hourly {
+                if let Some(slot) = slots.get_mut(usize::from(entry.slot)) {
+                    *slot = slot.saturating_add(entry.total_tokens);
                 }
-            })
-            .collect(),
-        TrendRange::Week => {
-            let this_week =
-                today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
-            (0..26)
-                .rev()
-                .map(|back| {
-                    let start = this_week - Duration::weeks(back);
-                    let tokens = (0..7)
-                        .map(|offset| {
-                            by_day
-                                .get(&(start + Duration::days(offset)))
-                                .copied()
-                                .unwrap_or(0)
-                        })
-                        .sum();
-                    TrendPoint {
-                        label: start.format("%-m/%-d").to_string(),
-                        tokens,
-                    }
+            }
+            slots
+                .into_iter()
+                .enumerate()
+                .map(|(index, tokens)| TrendPoint {
+                    label: if index == 47 {
+                        "24:00".to_string()
+                    } else {
+                        format!("{:02}:{:02}", index / 2, (index % 2) * 30)
+                    },
+                    tokens,
                 })
                 .collect()
+        }
+        TrendRange::Week => {
+            let start = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+            daily_span_series(by_day, start, today, "%-m/%-d")
         }
         TrendRange::Month => {
-            let this_month =
-                NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
-            (0..12)
-                .rev()
-                .map(|back| {
-                    let start = minus_months(this_month, back);
-                    let end = if back == 0 {
-                        today + Duration::days(1)
-                    } else {
-                        minus_months(this_month, back - 1)
-                    };
-                    let tokens = by_day
-                        .iter()
-                        .filter(|(day, _)| **day >= start && **day < end)
-                        .map(|(_, tokens)| *tokens)
-                        .sum();
-                    TrendPoint {
-                        label: start.format("%Y/%-m").to_string(),
-                        tokens,
-                    }
-                })
-                .collect()
+            let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+            daily_span_series(by_day, start, today, "%-m/%-d")
         }
         TrendRange::Total => {
-            let mut running = 0u64;
-            let mut recorded = by_day
+            let Some(start) = by_day
                 .iter()
-                .filter(|(_, tokens)| **tokens > 0)
-                .map(|(day, tokens)| (*day, *tokens))
-                .collect::<Vec<_>>();
-            recorded.sort_by_key(|(day, _)| *day);
-            recorded
-                .into_iter()
-                .map(|(day, tokens)| {
-                    running = running.saturating_add(tokens);
-                    TrendPoint {
-                        label: day.format("%Y/%-m").to_string(),
-                        tokens: running,
-                    }
-                })
-                .collect()
+                .filter(|(day, tokens)| **day <= today && **tokens > 0)
+                .map(|(day, _)| *day)
+                .min()
+            else {
+                return Vec::new();
+            };
+            daily_span_series(by_day, start, today, "%Y/%-m/%-d")
         }
     }
 }
 
-fn minus_months(date: NaiveDate, months: u32) -> NaiveDate {
-    let total = date.year() * 12 + date.month0() as i32 - months as i32;
-    let year = total.div_euclid(12);
-    let month = total.rem_euclid(12) as u32 + 1;
-    NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(date)
+fn daily_span_series(
+    by_day: &HashMap<NaiveDate, u64>,
+    start: NaiveDate,
+    end: NaiveDate,
+    format: &str,
+) -> Vec<TrendPoint> {
+    if start > end {
+        return Vec::new();
+    }
+    let days = (end - start).num_days();
+    (0..=days)
+        .map(|offset| {
+            let day = start + Duration::days(offset);
+            TrendPoint {
+                label: day.format(format).to_string(),
+                tokens: by_day.get(&day).copied().unwrap_or(0),
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -355,7 +343,7 @@ impl PanelDerived {
         let span = max_span.map_or(30, |days| days.clamp(1, 30));
         let daily_average_30 = data.thirty_days.total_tokens / span as u64;
 
-        let series = trend_series_from_map(&by_day, trend_range, today);
+        let series = trend_series_from_data(&data.today_half_hourly, &by_day, trend_range, today);
         let trend_max = series.iter().map(|point| point.tokens).max().unwrap_or(0);
         let trend_first = series
             .first()
@@ -1166,32 +1154,38 @@ impl MenuBarPanel {
                             window,
                             cx,
                         );
-                        paint_label(
-                            last.clone(),
-                            plot.origin.x + plot.size.width,
-                            baseline + px(3.0),
-                            TextAlign::Right,
-                            window,
-                            cx,
-                        );
+                        if last != first {
+                            paint_label(
+                                last.clone(),
+                                plot.origin.x + plot.size.width,
+                                baseline + px(3.0),
+                                TextAlign::Right,
+                                window,
+                                cx,
+                            );
+                        }
                         if points == 0 {
                             return;
                         }
-                        let step = if points > 1 {
-                            plot.size.width / (points - 1) as f32
+                        let curve = if points == 1 {
+                            let y = baseline - px(plot_height * ratios[0]);
+                            vec![
+                                point(plot.origin.x, y),
+                                point(plot.origin.x + plot.size.width, y),
+                            ]
                         } else {
-                            plot.size.width
+                            let step = plot.size.width / (points - 1) as f32;
+                            ratios
+                                .iter()
+                                .enumerate()
+                                .map(|(index, &ratio)| {
+                                    point(
+                                        plot.origin.x + step * index as f32,
+                                        baseline - px(plot_height * ratio),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
                         };
-                        let curve = ratios
-                            .iter()
-                            .enumerate()
-                            .map(|(index, &ratio)| {
-                                point(
-                                    plot.origin.x + step * index as f32,
-                                    baseline - px(plot_height * ratio),
-                                )
-                            })
-                            .collect::<Vec<_>>();
                         if let Ok(area) = trend_path(&curve, Some(baseline)) {
                             window.paint_path(area, fill_color);
                         }
@@ -1637,54 +1631,83 @@ mod tests {
     }
 
     #[test]
-    fn daily_trend_fills_missing_days() {
-        let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    fn day_trend_expands_today_into_48_half_hour_slots() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         let data = PanelData {
-            daily: vec![day("2026-11-29", 300), day("2026-11-27", 100)],
-            ..PanelData::default()
-        };
-        let series = trend_series(&data, TrendRange::Day, today);
-        assert_eq!(series.len(), 30);
-        assert_eq!(series[29].tokens, 300);
-        assert_eq!(series[28].tokens, 0);
-        assert_eq!(series[27].tokens, 100);
-        assert_eq!(series[0].label, "10/31");
-    }
-
-    #[test]
-    fn weekly_and_monthly_trends_aggregate() {
-        let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap(); // a Sunday
-        let data = PanelData {
-            daily: vec![
-                day("2026-11-23", 10), // this week (Mon)
-                day("2026-11-24", 20),
-                day("2026-11-16", 40), // last week
-                day("2026-10-01", 5),  // last month
+            today_half_hourly: vec![
+                HalfHourUsage {
+                    slot: 0,
+                    total_tokens: 100,
+                    estimated_cost_usd: None,
+                },
+                HalfHourUsage {
+                    slot: 29,
+                    total_tokens: 450,
+                    estimated_cost_usd: None,
+                },
             ],
             ..PanelData::default()
         };
-        let weeks = trend_series(&data, TrendRange::Week, today);
-        assert_eq!(weeks.len(), 26);
-        assert_eq!(weeks[25].tokens, 30);
-        assert_eq!(weeks[24].tokens, 40);
-        let months = trend_series(&data, TrendRange::Month, today);
-        assert_eq!(months.len(), 12);
-        assert_eq!(months[11].tokens, 70);
-        assert_eq!(months[10].tokens, 5);
-        assert_eq!(months[11].label, "2026/11");
+        let series = trend_series(&data, TrendRange::Day, today);
+        assert_eq!(series.len(), 48);
+        assert_eq!(series[0].label, "00:00");
+        assert_eq!(series[0].tokens, 100);
+        assert_eq!(series[1].tokens, 0);
+        assert_eq!(series[29].label, "14:30");
+        assert_eq!(series[29].tokens, 450);
+        assert_eq!(series[47].label, "24:00");
     }
 
     #[test]
-    fn cumulative_trend_sums_every_recorded_day() {
-        let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    fn week_and_month_trends_match_overview_calendar_periods() {
+        let sunday = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         let data = PanelData {
-            daily: vec![day("2026-10-02", 5), day("2026-10-01", 7)],
+            daily: vec![
+                day("2026-11-23", 10), // Mon of week
+                day("2026-11-25", 20), // Wed of week
+                day("2026-11-16", 40), // earlier this month
+                day("2026-10-01", 5),  // previous month
+                day("2026-11-30", 80), // next Monday
+            ],
+            ..PanelData::default()
+        };
+        let week = trend_series(&data, TrendRange::Week, sunday);
+        assert_eq!(week.len(), 7);
+        assert_eq!(week[0].label, "11/23");
+        assert_eq!(week[0].tokens, 10);
+        assert_eq!(week[1].tokens, 0);
+        assert_eq!(week[2].tokens, 20);
+        assert_eq!(week[6].label, "11/29");
+
+        // On Monday, this week contains just today.
+        let monday_week = trend_series(&data, TrendRange::Week, monday);
+        assert_eq!(monday_week.len(), 1);
+        assert_eq!(monday_week[0].label, "11/30");
+        assert_eq!(monday_week[0].tokens, 80);
+
+        let month = trend_series(&data, TrendRange::Month, sunday);
+        assert_eq!(month.len(), 29);
+        assert_eq!(month[0].label, "11/1");
+        assert_eq!(month[15].tokens, 40);
+        assert_eq!(month[28].label, "11/29");
+    }
+
+    #[test]
+    fn total_trend_spans_first_recorded_day_through_today() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 4).unwrap();
+        let data = PanelData {
+            daily: vec![day("2026-10-03", 5), day("2026-10-01", 7)],
             ..PanelData::default()
         };
         let series = trend_series(&data, TrendRange::Total, today);
-        assert_eq!(series.len(), 2);
-        assert_eq!(series[0].label, "2026/10");
-        assert_eq!(series[1].tokens, 12);
+        assert_eq!(series.len(), 4);
+        assert_eq!(series[0].label, "2026/10/1");
+        assert_eq!(series[0].tokens, 7);
+        assert_eq!(series[1].tokens, 0);
+        assert_eq!(series[2].tokens, 5);
+        assert_eq!(series[3].label, "2026/10/4");
+        assert_eq!(series[3].tokens, 0);
     }
 
     /// The panel is the root of its own window: it must render every

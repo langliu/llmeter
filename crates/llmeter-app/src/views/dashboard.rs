@@ -16,7 +16,7 @@ use gpui_component::{
     v_flex,
 };
 use llmeter_core::{Provider, ProviderDetection, ProviderStatus};
-use llmeter_storage::{DailyModelUsage, ModelUsage, ProjectUsage, ProviderUsage};
+use llmeter_storage::{DailyModelUsage, HalfHourUsage, ModelUsage, ProjectUsage, ProviderUsage};
 use rust_i18n::t;
 
 use crate::{
@@ -653,12 +653,57 @@ fn overview_page(
         .child(div().w_full().pt_4().child(provider_grid))
         .when_some(provider_detail, |this, detail| this.child(detail));
 
-    let trend_peak = range
-        .daily
-        .iter()
-        .map(|day| day.total_tokens)
-        .max()
-        .unwrap_or(0);
+    let show_half_hourly = !range.half_hourly.is_empty();
+    let daily_series = (!show_half_hourly).then(|| build_daily_trend_series(&range.daily));
+    let trend_peak = if show_half_hourly {
+        range
+            .half_hourly
+            .iter()
+            .map(|slot| slot.total_tokens)
+            .max()
+            .unwrap_or(0)
+    } else {
+        daily_series
+            .as_ref()
+            .and_then(|series| {
+                series
+                    .buckets
+                    .iter()
+                    .map(|bucket| bucket.total_tokens)
+                    .max()
+            })
+            .unwrap_or(0)
+    };
+    let trend_peak_label = if show_half_hourly {
+        t!(
+            "overview.trend_peak_half_hour",
+            value = format_tokens(trend_peak)
+        )
+        .to_string()
+    } else {
+        match daily_series.as_ref().map(|series| series.granularity) {
+            Some(DailyTrendGranularity::Week) => t!(
+                "overview.trend_peak_week",
+                value = format_tokens(trend_peak)
+            )
+            .to_string(),
+            Some(DailyTrendGranularity::Month) => t!(
+                "overview.trend_peak_month",
+                value = format_tokens(trend_peak)
+            )
+            .to_string(),
+            _ => t!("overview.trend_peak", value = format_tokens(trend_peak)).to_string(),
+        }
+    };
+    let trend_body = if show_half_hourly {
+        half_hour_trend(&range.half_hourly, view, p)
+    } else {
+        let buckets = daily_series
+            .as_ref()
+            .map(|series| series.buckets.as_slice())
+            .unwrap_or(&[]);
+        trend(buckets, view, p)
+    };
     let trend_card = surface_card(p)
         .flex_1()
         .min_w(px(0.0))
@@ -693,7 +738,7 @@ fn overview_page(
                             .bg(p.background)
                             .text_xs()
                             .text_color(p.muted_foreground)
-                            .child(t!("overview.trend_peak", value = format_tokens(trend_peak))),
+                            .child(trend_peak_label),
                     )
                 }),
         )
@@ -704,7 +749,7 @@ fn overview_page(
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
-                .child(trend(&range.daily, view, p)),
+                .child(trend_body),
         );
 
     div()
@@ -2298,25 +2343,170 @@ pub(crate) fn heatmap_level_color(level: usize, p: Palette) -> gpui::Hsla {
     }
 }
 
-fn trend(
-    daily: &[llmeter_storage::DailyUsage],
-    view: &LLMeterView,
-    p: Palette,
-) -> gpui::AnyElement {
-    if daily.is_empty() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DailyTrendGranularity {
+    Day,
+    Week,
+    Month,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TrendBucket {
+    axis_label: String,
+    tooltip_label: String,
+    total_tokens: u64,
+    estimated_cost_usd: Option<f64>,
+}
+
+struct DailyTrendSeries {
+    granularity: DailyTrendGranularity,
+    buckets: Vec<TrendBucket>,
+}
+
+fn add_optional_cost(left: Option<f64>, right: Option<f64>) -> Option<f64> {
+    match (left, right) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Keeps multi-month / all-time ranges readable while guaranteeing that the
+/// x-axis endpoints, peak pill, and bar tooltips all describe the exact same
+/// series (no hidden truncation).
+fn build_daily_trend_series(daily: &[llmeter_storage::DailyUsage]) -> DailyTrendSeries {
+    if daily.len() <= 31 {
+        return DailyTrendSeries {
+            granularity: DailyTrendGranularity::Day,
+            buckets: daily
+                .iter()
+                .map(|day| TrendBucket {
+                    axis_label: day.day.clone(),
+                    tooltip_label: day.day.clone(),
+                    total_tokens: day.total_tokens,
+                    estimated_cost_usd: day.estimated_cost_usd,
+                })
+                .collect(),
+        };
+    }
+
+    let parsed: Vec<(NaiveDate, &llmeter_storage::DailyUsage)> = daily
+        .iter()
+        .filter_map(|day| {
+            NaiveDate::parse_from_str(&day.day, "%Y-%m-%d")
+                .ok()
+                .map(|date| (date, day))
+        })
+        .collect();
+    let (Some((first_date, _)), Some((last_date, _))) = (parsed.first(), parsed.last()) else {
+        return DailyTrendSeries {
+            granularity: DailyTrendGranularity::Day,
+            buckets: daily
+                .iter()
+                .map(|day| TrendBucket {
+                    axis_label: day.day.clone(),
+                    tooltip_label: day.day.clone(),
+                    total_tokens: day.total_tokens,
+                    estimated_cost_usd: day.estimated_cost_usd,
+                })
+                .collect(),
+        };
+    };
+
+    let span_days = (*last_date - *first_date).num_days() + 1;
+    if span_days <= 210 {
+        let first_week =
+            *first_date - Duration::days(i64::from(first_date.weekday().num_days_from_monday()));
+        let last_week =
+            *last_date - Duration::days(i64::from(last_date.weekday().num_days_from_monday()));
+        let week_count = ((last_week - first_week).num_days() / 7 + 1).max(1) as usize;
+        let mut buckets: Vec<TrendBucket> = (0..week_count)
+            .map(|index| {
+                let start = first_week + Duration::weeks(index as i64);
+                let end = start + Duration::days(6);
+                let axis_label = start.format("%Y-%m-%d").to_string();
+                let tooltip_label = if start.year() == end.year() {
+                    format!("{} ~ {}", start.format("%Y-%m-%d"), end.format("%m-%d"))
+                } else {
+                    format!("{} ~ {}", start.format("%Y-%m-%d"), end.format("%Y-%m-%d"))
+                };
+                TrendBucket {
+                    axis_label,
+                    tooltip_label,
+                    total_tokens: 0,
+                    estimated_cost_usd: None,
+                }
+            })
+            .collect();
+        for (date, day) in parsed {
+            let week_start =
+                date - Duration::days(i64::from(date.weekday().num_days_from_monday()));
+            let index = ((week_start - first_week).num_days() / 7) as usize;
+            if let Some(bucket) = buckets.get_mut(index) {
+                bucket.total_tokens = bucket.total_tokens.saturating_add(day.total_tokens);
+                bucket.estimated_cost_usd =
+                    add_optional_cost(bucket.estimated_cost_usd, day.estimated_cost_usd);
+            }
+        }
+        return DailyTrendSeries {
+            granularity: DailyTrendGranularity::Week,
+            buckets,
+        };
+    }
+
+    let first_ym = first_date.year() * 12 + first_date.month0() as i32;
+    let last_ym = last_date.year() * 12 + last_date.month0() as i32;
+    let month_count = (last_ym - first_ym + 1).max(1) as usize;
+    let mut buckets: Vec<TrendBucket> = (0..month_count)
+        .map(|offset| {
+            let ym = first_ym + offset as i32;
+            let year = ym.div_euclid(12);
+            let month = ym.rem_euclid(12) + 1;
+            let label = format!("{year:04}-{month:02}");
+            TrendBucket {
+                axis_label: label.clone(),
+                tooltip_label: label,
+                total_tokens: 0,
+                estimated_cost_usd: None,
+            }
+        })
+        .collect();
+    for (date, day) in parsed {
+        let ym = date.year() * 12 + date.month0() as i32;
+        let index = (ym - first_ym) as usize;
+        if let Some(bucket) = buckets.get_mut(index) {
+            bucket.total_tokens = bucket.total_tokens.saturating_add(day.total_tokens);
+            bucket.estimated_cost_usd =
+                add_optional_cost(bucket.estimated_cost_usd, day.estimated_cost_usd);
+        }
+    }
+    DailyTrendSeries {
+        granularity: DailyTrendGranularity::Month,
+        buckets,
+    }
+}
+
+fn trend(buckets: &[TrendBucket], view: &LLMeterView, p: Palette) -> gpui::AnyElement {
+    if buckets.is_empty() {
         return div()
             .size_full()
             .child(empty_state(t!("overview.no_daily").to_string(), p))
             .into_any_element();
     }
-    let max = daily.iter().map(|day| day.total_tokens).max().unwrap_or(0);
+    let max = buckets
+        .iter()
+        .map(|bucket| bucket.total_tokens)
+        .max()
+        .unwrap_or(0);
     let scale_max = max.max(1);
+    let dense = buckets.len() > 36;
     let mut chart = div()
         .debug_selector(|| "trend-chart".into())
         .relative()
         .flex()
         .items_end()
-        .gap_1()
+        .gap(if dense { px(2.0) } else { px(4.0) })
         .flex_1()
         .min_h(px(136.0))
         .w_full()
@@ -2332,42 +2522,40 @@ fn trend(
                     .border_color(p.border.opacity(0.35)),
             ),
         );
-    for (index, day) in daily.iter().rev().take(30).rev().enumerate() {
-        let ratio = (day.total_tokens as f32 / scale_max as f32).max(if day.total_tokens > 0 {
-            0.04
-        } else {
-            0.01
-        });
-        let tooltip_text = trend_tooltip_text(day, view);
+    for (index, bucket) in buckets.iter().enumerate() {
+        let active = bucket.total_tokens > 0;
+        let ratio =
+            (bucket.total_tokens as f32 / scale_max as f32).max(if active { 0.04 } else { 0.01 });
+        let tooltip_text = trend_tooltip_text(bucket, view);
         chart = chart.child(
             div()
                 .id(("trend-bar", index))
                 .debug_selector(move || format!("trend-bar-{index}"))
                 .flex_1()
-                .min_w(px(4.0))
+                .min_w(if dense { px(2.0) } else { px(4.0) })
                 .max_w(px(28.0))
                 .h(relative(ratio))
                 .min_h(px(2.0))
                 .rounded_t_md()
-                .bg(if day.total_tokens > 0 {
+                .bg(if active {
                     p.link.opacity(0.82)
                 } else {
                     p.muted
                 })
-                .hover(move |style| style.bg(p.link))
+                .hover(move |style| style.bg(if active { p.link } else { p.link.opacity(0.45) }))
                 .tooltip(move |_, cx| cx.new(|_| TrendTooltip(tooltip_text.clone())).into()),
         );
     }
-    let first_day = daily.first().expect("daily is not empty");
-    let last_day = daily.last().expect("daily is not empty");
-    let axis_right = if first_day.day == last_day.day {
-        let mut summary = format_tokens(first_day.total_tokens);
-        if let Some(cost) = first_day.estimated_cost_usd {
+    let first = buckets.first().expect("buckets is not empty");
+    let last = buckets.last().expect("buckets is not empty");
+    let axis_right = if first.axis_label == last.axis_label {
+        let mut summary = format_tokens(first.total_tokens);
+        if let Some(cost) = first.estimated_cost_usd {
             summary.push_str(&format!(" · {}", view.format_amount(cost)));
         }
         summary
     } else {
-        last_day.day.clone()
+        last.axis_label.clone()
     };
     div()
         .size_full()
@@ -2381,15 +2569,138 @@ fn trend(
                 .justify_between()
                 .text_xs()
                 .text_color(p.muted_foreground)
-                .child(first_day.day.clone())
+                .child(first.axis_label.clone())
                 .child(axis_right),
         )
         .into_any_element()
 }
 
-fn trend_tooltip_text(day: &llmeter_storage::DailyUsage, view: &LLMeterView) -> String {
-    let mut text = format!("{} · {} tokens", day.day, format_tokens(day.total_tokens));
-    if let Some(cost) = day.estimated_cost_usd {
+const HALF_HOUR_SLOTS: usize = 48;
+
+fn expand_half_hour_slots(slots: &[HalfHourUsage]) -> [HalfHourUsage; HALF_HOUR_SLOTS] {
+    let mut buckets = std::array::from_fn(|index| HalfHourUsage {
+        slot: index as u8,
+        total_tokens: 0,
+        estimated_cost_usd: None,
+    });
+    for entry in slots {
+        let index = usize::from(entry.slot);
+        if let Some(bucket) = buckets.get_mut(index) {
+            bucket.total_tokens = bucket.total_tokens.saturating_add(entry.total_tokens);
+            bucket.estimated_cost_usd = match (bucket.estimated_cost_usd, entry.estimated_cost_usd)
+            {
+                (Some(left), Some(right)) => Some(left + right),
+                (Some(left), None) => Some(left),
+                (None, Some(right)) => Some(right),
+                (None, None) => None,
+            };
+        }
+    }
+    buckets
+}
+
+fn half_hour_slot_label(slot: u8) -> String {
+    let index = u32::from(slot.min((HALF_HOUR_SLOTS - 1) as u8));
+    let start_hour = index / 2;
+    let start_min = (index % 2) * 30;
+    let end_index = index + 1;
+    let end_hour = end_index / 2;
+    let end_min = (end_index % 2) * 30;
+    format!("{start_hour:02}:{start_min:02}-{end_hour:02}:{end_min:02}")
+}
+
+fn half_hour_trend(slots: &[HalfHourUsage], view: &LLMeterView, p: Palette) -> gpui::AnyElement {
+    let buckets = expand_half_hour_slots(slots);
+    let max = buckets
+        .iter()
+        .map(|slot| slot.total_tokens)
+        .max()
+        .unwrap_or(0);
+    let scale_max = max.max(1);
+    let mut chart = div()
+        .debug_selector(|| "trend-chart".into())
+        .relative()
+        .flex()
+        .items_end()
+        .gap(px(2.0))
+        .flex_1()
+        .min_h(px(136.0))
+        .w_full()
+        .border_b_1()
+        .border_color(p.border)
+        .child(
+            div().absolute().inset_0().child(
+                div()
+                    .w_full()
+                    .h(relative(0.5))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(p.border.opacity(0.35)),
+            ),
+        );
+    for (index, bucket) in buckets.iter().enumerate() {
+        let active = bucket.total_tokens > 0;
+        let ratio =
+            (bucket.total_tokens as f32 / scale_max as f32).max(if active { 0.04 } else { 0.01 });
+        let tooltip_text = half_hour_tooltip_text(bucket, view);
+        chart = chart.child(
+            div()
+                .id(("trend-bar", index))
+                .debug_selector(move || format!("trend-bar-{index}"))
+                .flex_1()
+                .min_w(px(2.0))
+                .h(relative(ratio))
+                .min_h(px(2.0))
+                .rounded_t_sm()
+                .bg(if active {
+                    p.link.opacity(0.82)
+                } else {
+                    p.muted
+                })
+                .hover(move |style| style.bg(if active { p.link } else { p.link.opacity(0.45) }))
+                .tooltip(move |_, cx| cx.new(|_| TrendTooltip(tooltip_text.clone())).into()),
+        );
+    }
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(chart)
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child("00:00")
+                .child("06:00")
+                .child("12:00")
+                .child("18:00")
+                .child("24:00"),
+        )
+        .into_any_element()
+}
+
+fn half_hour_tooltip_text(slot: &HalfHourUsage, view: &LLMeterView) -> String {
+    let mut text = format!(
+        "{} · {} tokens",
+        half_hour_slot_label(slot.slot),
+        format_tokens(slot.total_tokens)
+    );
+    if let Some(cost) = slot.estimated_cost_usd {
+        text.push_str(&format!(" · {}", view.format_amount(cost)));
+    }
+    text
+}
+
+fn trend_tooltip_text(bucket: &TrendBucket, view: &LLMeterView) -> String {
+    let mut text = format!(
+        "{} · {} tokens",
+        bucket.tooltip_label,
+        format_tokens(bucket.total_tokens)
+    );
+    if let Some(cost) = bucket.estimated_cost_usd {
         text.push_str(&format!(" · {}", view.format_amount(cost)));
     }
     text
@@ -2602,10 +2913,13 @@ fn format_heatmap_tokens(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use chrono::{Duration, NaiveDate};
+
     use super::{
-        HEATMAP_CELL, HEATMAP_GAP, HEATMAP_WEEKS, aggregate_model_usage, cache_hit_rate,
-        format_detail_percentage, heatmap_hit_index, provider_card_columns, total_prompt_input,
-        visible_model_usage,
+        DailyTrendGranularity, HALF_HOUR_SLOTS, HEATMAP_CELL, HEATMAP_GAP, HEATMAP_WEEKS,
+        aggregate_model_usage, build_daily_trend_series, cache_hit_rate, expand_half_hour_slots,
+        format_detail_percentage, half_hour_slot_label, heatmap_hit_index, provider_card_columns,
+        total_prompt_input, visible_model_usage,
     };
     use gpui::{Bounds, point, px, size};
     use llmeter_core::Provider;
@@ -2780,5 +3094,94 @@ mod tests {
         }];
         assert_eq!(visible_model_usage(&models).count(), 0);
         assert_eq!(visible_model_usage(&[]).count(), 0);
+    }
+
+    #[test]
+    fn half_hour_slots_expand_to_48_and_format_labels() {
+        let expanded = expand_half_hour_slots(&[
+            llmeter_storage::HalfHourUsage {
+                slot: 0,
+                total_tokens: 1_000,
+                estimated_cost_usd: Some(0.1),
+            },
+            llmeter_storage::HalfHourUsage {
+                slot: 47,
+                total_tokens: 2_500,
+                estimated_cost_usd: Some(0.25),
+            },
+        ]);
+        assert_eq!(expanded.len(), HALF_HOUR_SLOTS);
+        assert_eq!(expanded[0].total_tokens, 1_000);
+        assert_eq!(expanded[24].total_tokens, 0);
+        assert_eq!(expanded[47].total_tokens, 2_500);
+        assert_eq!(half_hour_slot_label(0), "00:00-00:30");
+        assert_eq!(half_hour_slot_label(1), "00:30-01:00");
+        assert_eq!(half_hour_slot_label(29), "14:30-15:00");
+        assert_eq!(half_hour_slot_label(47), "23:30-24:00");
+    }
+
+    #[test]
+    fn daily_trend_series_buckets_long_histories_so_bars_and_axis_match() {
+        let make_day = |date: NaiveDate, tokens: u64, cost: f64| llmeter_storage::DailyUsage {
+            day: date.format("%Y-%m-%d").to_string(),
+            total_tokens: tokens,
+            estimated_cost_usd: Some(cost),
+        };
+
+        // <= 31 recorded days stays daily and preserves first/last exactly.
+        let start_short = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let short: Vec<_> = (0..30)
+            .map(|offset| make_day(start_short + Duration::days(offset), 100, 0.1))
+            .collect();
+        let short_series = build_daily_trend_series(&short);
+        assert_eq!(short_series.granularity, DailyTrendGranularity::Day);
+        assert_eq!(short_series.buckets.len(), 30);
+        assert_eq!(
+            short_series.buckets.first().unwrap().axis_label,
+            "2026-11-01"
+        );
+        assert_eq!(
+            short_series.buckets.last().unwrap().axis_label,
+            "2026-11-30"
+        );
+
+        // 60 consecutive days (> 31 days, <= 210 day span) aggregates by week.
+        let start_week = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        let medium: Vec<_> = (0..60)
+            .map(|offset| make_day(start_week + Duration::days(offset), 100, 0.1))
+            .collect();
+        let medium_series = build_daily_trend_series(&medium);
+        assert_eq!(medium_series.granularity, DailyTrendGranularity::Week);
+        assert_eq!(medium_series.buckets[0].axis_label, "2026-08-31");
+        assert_eq!(medium_series.buckets[0].total_tokens, 600); // Tue Sep 1 .. Sun Sep 6
+        assert_eq!(
+            medium_series
+                .buckets
+                .iter()
+                .map(|b| b.total_tokens)
+                .sum::<u64>(),
+            6_000
+        );
+
+        // Multi-month all-time history (> 210 day span) aggregates by month and
+        // starts on the true first recorded month rather than truncating to 30 days.
+        let mut long = vec![make_day(
+            NaiveDate::from_ymd_opt(2025, 9, 15).unwrap(),
+            500,
+            0.5,
+        )];
+        let recent_start = NaiveDate::from_ymd_opt(2026, 10, 20).unwrap();
+        for offset in 0..42 {
+            long.push(make_day(recent_start + Duration::days(offset), 100, 0.1));
+        }
+        let long_series = build_daily_trend_series(&long);
+        assert_eq!(long_series.granularity, DailyTrendGranularity::Month);
+        assert_eq!(long_series.buckets.len(), 15); // 2025-09 .. 2026-11
+        assert_eq!(long_series.buckets[0].axis_label, "2025-09");
+        assert_eq!(long_series.buckets[0].tooltip_label, "2025-09");
+        assert_eq!(long_series.buckets[0].total_tokens, 500);
+        assert_eq!(long_series.buckets[1].axis_label, "2025-10");
+        assert_eq!(long_series.buckets[1].total_tokens, 0);
+        assert_eq!(long_series.buckets.last().unwrap().axis_label, "2026-11");
     }
 }
