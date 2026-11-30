@@ -22,7 +22,7 @@ use crate::{
     state::UiSnapshot,
     views::{
         limits::limits_page, palette::Palette, provider_brand::provider_logo,
-        sessions::sessions_page, settings::settings_page,
+        sessions::sessions_page, settings::settings_page, title_bar::window_grip,
     },
 };
 
@@ -244,7 +244,11 @@ fn overview_page(
                                         .justify_center()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if is_top { p.link } else { p.muted_foreground })
+                                        .text_color(if is_top {
+                                            p.link
+                                        } else {
+                                            p.muted_foreground
+                                        })
                                         .child((index + 1).to_string()),
                                 )
                                 .child(
@@ -291,11 +295,7 @@ fn overview_page(
                                 .h_full()
                                 .w(relative(ratio))
                                 .rounded_full()
-                                .bg(if is_top {
-                                    p.link
-                                } else {
-                                    p.link.opacity(0.65)
-                                }),
+                                .bg(if is_top { p.link } else { p.link.opacity(0.65) }),
                         ),
                 ),
         );
@@ -807,12 +807,7 @@ fn token_breakdown_pill(label: String, value: String, p: Palette) -> impl IntoEl
         .border_color(p.border.opacity(0.75))
         .bg(p.background)
         .gap(px(2.0))
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(label),
-        )
+        .child(div().text_xs().text_color(p.muted_foreground).child(label))
         .child(
             div()
                 .text_sm()
@@ -1259,39 +1254,43 @@ fn sidebar(
         .border_color(p.border)
         .text_color(sidebar_foreground)
         .child(
-            div()
+            window_grip("sidebar-grip")
                 .flex()
-                .items_center()
-                .gap_2()
+                .flex_col()
                 .px_2()
                 .pt_3()
+                .gap_2()
                 .child(
                     div()
-                        .size(px(24.0))
-                        .rounded_md()
-                        .bg(p.link)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_color(p.surface)
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .child("L"),
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(24.0))
+                                .rounded_md()
+                                .bg(p.link)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(p.surface)
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child("L"),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t!("app.name")),
+                        ),
                 )
                 .child(
                     div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t!("app.name")),
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(t!("app.tagline")),
                 ),
-        )
-        .child(
-            div()
-                .pt_2()
-                .px_2()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(t!("app.tagline")),
         )
         .child(navigation)
         .child(div().flex_1())
@@ -1456,7 +1455,7 @@ fn theme_option_icon(preference: ThemePreference, color: gpui::Hsla) -> AnyEleme
 }
 
 fn page_heading(title: String, subtitle: String, p: Palette) -> impl IntoElement {
-    div()
+    window_grip("page-heading")
         .flex()
         .flex_col()
         .gap_1()
@@ -2240,17 +2239,14 @@ fn trend(
         .border_b_1()
         .border_color(p.border)
         .child(
-            div()
-                .absolute()
-                .inset_0()
-                .child(
-                    div()
-                        .w_full()
-                        .h(relative(0.5))
-                        .border_t_1()
-                        .border_b_1()
-                        .border_color(p.border.opacity(0.35)),
-                ),
+            div().absolute().inset_0().child(
+                div()
+                    .w_full()
+                    .h(relative(0.5))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(p.border.opacity(0.35)),
+            ),
         );
     for (index, day) in daily.iter().rev().take(30).rev().enumerate() {
         let ratio = (day.total_tokens as f32 / scale_max as f32).max(if day.total_tokens > 0 {

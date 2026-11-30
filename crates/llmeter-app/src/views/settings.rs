@@ -16,7 +16,7 @@ use crate::{
     app::{LLMeterView, ThemePreference},
     currency::DisplayCurrency,
     i18n::LocalePreference,
-    views::palette::Palette,
+    views::{palette::Palette, title_bar::window_grip},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub(crate) fn settings_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
         .px_6()
         .pb_3()
         .child(
-            div()
+            window_grip("page-heading")
                 .text_xl()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.foreground)

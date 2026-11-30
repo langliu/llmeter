@@ -9,7 +9,7 @@ use rust_i18n::t;
 
 use crate::{
     app::LLMeterView,
-    views::{palette::Palette, provider_brand::provider_logo},
+    views::{palette::Palette, provider_brand::provider_logo, title_bar::window_grip},
 };
 
 pub(crate) const LIMIT_PROVIDERS: [Provider; 8] = [
@@ -77,7 +77,9 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
                 .justify_between()
                 .gap_4()
                 .child(
-                    v_flex()
+                    window_grip("page-heading")
+                        .flex()
+                        .flex_col()
                         .gap_2()
                         .child(
                             div()

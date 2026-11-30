@@ -30,7 +30,7 @@ use rust_i18n::t;
 
 use crate::{
     app::LLMeterView,
-    views::{palette::Palette, provider_brand::provider_logo},
+    views::{palette::Palette, provider_brand::provider_logo, title_bar::window_grip},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,7 +142,9 @@ pub(crate) fn sessions_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
                 .items_start()
                 .justify_between()
                 .child(
-                    v_flex()
+                    window_grip("page-heading")
+                        .flex()
+                        .flex_col()
                         .gap_2()
                         .child(
                             div()
