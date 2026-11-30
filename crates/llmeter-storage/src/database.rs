@@ -1483,4 +1483,47 @@ mod tests {
             vec![Provider::Claude, Provider::Codex]
         );
     }
+
+    #[test]
+    fn get_half_hour_usage_groups_events_by_local_thirty_minute_slot() {
+        let database = Database::open_in_memory().unwrap();
+        let repository = UsageRepository::new(database.clone());
+        let day = chrono::Local::now().date_naive();
+        let local_at = |hour: u32, minute: u32| {
+            use chrono::TimeZone;
+            let naive = day.and_hms_opt(hour, minute, 0).unwrap();
+            chrono::Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let start = local_at(0, 0);
+        let end = start + chrono::Duration::days(1);
+
+        let make_event = |id: &str, hour: u32, minute: u32, tokens: u64, cost: f64| {
+            let mut item = event(id, Some(id), tokens);
+            item.timestamp = local_at(hour, minute);
+            item.estimated_cost_usd = Some(cost);
+            item
+        };
+        database
+            .insert_usage_events(&[
+                make_event("e1", 0, 5, 100, 0.1),
+                make_event("e2", 0, 29, 250, 0.25),
+                make_event("e3", 0, 30, 400, 0.4),
+                make_event("e4", 14, 45, 900, 0.9),
+            ])
+            .unwrap();
+
+        let slots = repository.get_half_hour_usage(start, end).unwrap();
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[0].slot, 0);
+        assert_eq!(slots[0].total_tokens, 350);
+        assert!((slots[0].estimated_cost_usd.unwrap() - 0.35).abs() < 1e-9);
+        assert_eq!(slots[1].slot, 1);
+        assert_eq!(slots[1].total_tokens, 400);
+        assert_eq!(slots[2].slot, 29);
+        assert_eq!(slots[2].total_tokens, 900);
+    }
 }

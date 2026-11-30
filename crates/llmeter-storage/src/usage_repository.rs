@@ -25,6 +25,14 @@ pub struct DailyUsage {
     pub estimated_cost_usd: Option<f64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HalfHourUsage {
+    /// Local half-hour bucket index: `0` = `00:00-00:30`, ..., `47` = `23:30-24:00`.
+    pub slot: u8,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DailyModelUsage {
     pub day: String,
@@ -375,6 +383,15 @@ impl UsageRepository {
             .with_reader(|connection| query_daily_usage(connection, start, end))
     }
 
+    pub fn get_half_hour_usage(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<HalfHourUsage>, StorageError> {
+        self.database
+            .with_reader(|connection| query_half_hour_usage(connection, start, end))
+    }
+
     pub fn get_daily_model_usage(
         &self,
         start: DateTime<Utc>,
@@ -637,6 +654,32 @@ fn query_daily_usage(
     let rows = statement.query_map(params![start.timestamp(), end.timestamp()], |row| {
         Ok(DailyUsage {
             day: row.get(0)?,
+            total_tokens: from_sqlite_u64(row.get(1)?),
+            estimated_cost_usd: row.get(2)?,
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
+}
+
+fn query_half_hour_usage(
+    connection: &Connection,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Vec<HalfHourUsage>, StorageError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT (CAST(strftime('%H', timestamp, 'unixepoch', 'localtime') AS INTEGER) * 2
+                 + CASE WHEN CAST(strftime('%M', timestamp, 'unixepoch', 'localtime') AS INTEGER) < 30
+                        THEN 0 ELSE 1 END) AS slot,
+                COALESCE(SUM(total_tokens), 0),
+                SUM(COALESCE(reported_cost_usd, estimated_cost_usd))
+         FROM usage_events WHERE timestamp >= ?1 AND timestamp < ?2
+         GROUP BY slot ORDER BY slot",
+    )?;
+    let rows = statement.query_map(params![start.timestamp(), end.timestamp()], |row| {
+        let slot: i64 = row.get(0)?;
+        Ok(HalfHourUsage {
+            slot: u8::try_from(slot.clamp(0, 47)).unwrap_or(0),
             total_tokens: from_sqlite_u64(row.get(1)?),
             estimated_cost_usd: row.get(2)?,
         })
