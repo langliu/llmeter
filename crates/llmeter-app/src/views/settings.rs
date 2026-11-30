@@ -360,7 +360,7 @@ fn data_card(view: &LLMeterView, p: Palette, cx: &mut Context<LLMeterView>) -> i
 
     let refresh = Button::new("refresh-data")
         .ghost()
-        .icon(IconName::Redo)
+        .icon(IconName::RefreshCw)
         .label(t!("settings.refresh").to_string())
         .on_click(cx.listener(|view, _, _, cx| view.refresh_sessions(cx)));
 

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use llmeter_core::ProviderDetection;
@@ -7,8 +7,11 @@ use llmeter_storage::{
     SessionLoad, SessionSummary, UsageRepository,
 };
 
+pub(crate) type DashboardCache = Rc<RefCell<Option<UiSnapshot>>>;
+
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
+    pub today_start: Option<DateTime<Utc>>,
     pub today: Overview,
     pub seven_days: Overview,
     pub thirty_days: Overview,
@@ -51,10 +54,10 @@ impl OverviewRangeSnapshot {
 }
 
 impl UiSnapshot {
-    /// Placeholder rendered before the first background load lands. The
-    /// dashboard's pending/empty states stand in for the data until then.
+    /// Fallback state when the initial dashboard query fails.
     pub fn empty(database_path: PathBuf) -> Self {
         Self {
+            today_start: None,
             today: Default::default(),
             seven_days: Default::default(),
             thirty_days: Default::default(),
@@ -75,12 +78,13 @@ impl UiSnapshot {
 
     pub fn load(
         repository: &UsageRepository,
+        now: DateTime<Local>,
         overview_start: DateTime<Utc>,
         overview_end: DateTime<Utc>,
         session_load: SessionLoad,
     ) -> Result<Self, llmeter_storage::StorageError> {
-        let now = Utc::now();
-        let today_start = local_midnight(Local::now().date_naive());
+        let today_start = local_midnight(now.date_naive());
+        let now = now.with_timezone(&Utc);
         let seven_start = now - Duration::days(7);
         let thirty_start = now - Duration::days(30);
         let now_end = now + Duration::seconds(1);
@@ -95,6 +99,7 @@ impl UiSnapshot {
             session_load,
         })?;
         Ok(Self {
+            today_start: Some(today_start),
             today: data.today,
             seven_days: data.seven_days,
             thirty_days: data.thirty_days,

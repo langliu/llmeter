@@ -3706,6 +3706,7 @@ name = "llmeter-app"
 version = "0.1.14"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "chrono",
  "gpui-component",
  "gpui-kit-assets",
@@ -3718,6 +3719,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "rust-i18n",
  "sys-locale",
  "tracing",

@@ -17,7 +17,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex, v_flex,
 };
-use llmeter_core::{LimitWindow, ProviderLimits, ResetCredit};
+use llmeter_core::{LimitWindow, LimitsSnapshot, Provider, ProviderLimits};
 use llmeter_storage::{DailyModelUsage, DailyUsage, DashboardQuery, Overview, SessionLoad};
 use rust_i18n::t;
 
@@ -109,6 +109,20 @@ impl PanelData {
         })
     }
 
+    pub(crate) fn is_same_local_day(&self, today: NaiveDate) -> bool {
+        self.loaded_at.with_timezone(&Local).date_naive() == today
+    }
+
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        self.today == other.today
+            && self.seven_days == other.seven_days
+            && self.thirty_days == other.thirty_days
+            && self.all_time == other.all_time
+            && self.heatmap_daily == other.heatmap_daily
+            && self.heatmap_models == other.heatmap_models
+            && self.daily == other.daily
+    }
+
     /// The recorded day -> tokens map for all-time history.
     fn by_day(&self) -> HashMap<NaiveDate, u64> {
         self.daily
@@ -119,34 +133,6 @@ impl PanelData {
                     .map(|day| (day, entry.total_tokens))
             })
             .collect()
-    }
-
-    /// Days with recorded usage over the last `days` days (`u32::MAX` for
-    /// the whole history).
-    pub(crate) fn active_days(&self, days: u32) -> usize {
-        let today = Local::now().date_naive();
-        let since = today
-            .checked_sub_signed(Duration::days(days.into()))
-            .unwrap_or(NaiveDate::MIN);
-        self.by_day()
-            .into_iter()
-            .filter(|(day, tokens)| *tokens > 0 && *day > since && *day <= today)
-            .count()
-    }
-
-    /// Daily average over the last thirty days, divided by the days since
-    /// the first record when that history is shorter.
-    pub(crate) fn daily_average(&self) -> u64 {
-        let today = Local::now().date_naive();
-        let span = self
-            .by_day()
-            .into_iter()
-            .filter(|(_, tokens)| *tokens > 0)
-            .map(|(day, _)| (today - day).num_days() + 1)
-            .max()
-            .unwrap_or(30)
-            .clamp(1, 30);
-        self.thirty_days.total_tokens / span as u64
     }
 }
 
@@ -183,12 +169,21 @@ pub(crate) struct TrendPoint {
     pub tokens: u64,
 }
 
+#[cfg(test)]
 pub(crate) fn trend_series(
     data: &PanelData,
     range: TrendRange,
     today: NaiveDate,
 ) -> Vec<TrendPoint> {
     let by_day = data.by_day();
+    trend_series_from_map(&by_day, range, today)
+}
+
+fn trend_series_from_map(
+    by_day: &HashMap<NaiveDate, u64>,
+    range: TrendRange,
+    today: NaiveDate,
+) -> Vec<TrendPoint> {
     match range {
         TrendRange::Day => (0..30)
             .rev()
@@ -275,16 +270,176 @@ fn minus_months(date: NaiveDate, months: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(date)
 }
 
+#[derive(Clone, Debug)]
+struct PreparedResetCard {
+    expires_label: SharedString,
+    ratio: f32,
+}
+
+/// Precomputed per-data/per-range values so scrolling the panel does not
+/// re-parse every historical date string or rebuild HashMaps on every frame.
+struct PanelDerived {
+    today: NaiveDate,
+    trend_range: TrendRange,
+    data_version: u64,
+    has_data: bool,
+    active_days_7: usize,
+    daily_average_30: u64,
+    active_days_total: usize,
+    month_headers: Vec<Option<u32>>,
+    trend_max: u64,
+    trend_first: SharedString,
+    trend_last: SharedString,
+    trend_ratios: Rc<Vec<f32>>,
+}
+
+impl PanelDerived {
+    fn compute(
+        data: Option<&PanelData>,
+        trend_range: TrendRange,
+        today: NaiveDate,
+        data_version: u64,
+    ) -> Self {
+        let start = today
+            - Duration::days(i64::from(today.weekday().num_days_from_sunday()))
+            - Duration::days((PANEL_HEATMAP_WEEKS - 1) * 7);
+        let month_headers = (0..PANEL_HEATMAP_WEEKS)
+            .map(|week| {
+                let week_start = start + Duration::days(week * 7);
+                if week == 0 {
+                    (week_start.day() <= 14).then_some(week_start.month())
+                } else {
+                    (0..7).find_map(|offset| {
+                        let date = week_start + Duration::days(offset);
+                        (date <= today && date.day() == 1).then_some(date.month())
+                    })
+                }
+            })
+            .collect();
+
+        let Some(data) = data else {
+            return Self {
+                today,
+                trend_range,
+                data_version,
+                has_data: false,
+                active_days_7: 0,
+                daily_average_30: 0,
+                active_days_total: 0,
+                month_headers,
+                trend_max: 0,
+                trend_first: SharedString::default(),
+                trend_last: SharedString::default(),
+                trend_ratios: Rc::new(Vec::new()),
+            };
+        };
+
+        let by_day = data.by_day();
+        let since_7 = today - Duration::days(7);
+        let mut active_days_7 = 0usize;
+        let mut active_days_total = 0usize;
+        let mut max_span: Option<i64> = None;
+        for (&day, &tokens) in &by_day {
+            if tokens == 0 {
+                continue;
+            }
+            if day <= today {
+                active_days_total += 1;
+                if day > since_7 {
+                    active_days_7 += 1;
+                }
+            }
+            let days = (today - day).num_days() + 1;
+            max_span = Some(max_span.map_or(days, |current| current.max(days)));
+        }
+        let span = max_span.map_or(30, |days| days.clamp(1, 30));
+        let daily_average_30 = data.thirty_days.total_tokens / span as u64;
+
+        let series = trend_series_from_map(&by_day, trend_range, today);
+        let trend_max = series.iter().map(|point| point.tokens).max().unwrap_or(0);
+        let trend_first = series
+            .first()
+            .map(|point| SharedString::from(point.label.clone()))
+            .unwrap_or_default();
+        let trend_last = series
+            .last()
+            .map(|point| SharedString::from(point.label.clone()))
+            .unwrap_or_default();
+        let denom = trend_max.max(1) as f64;
+        let trend_ratios = Rc::new(
+            series
+                .iter()
+                .map(|entry| (entry.tokens as f64 / denom) as f32)
+                .collect(),
+        );
+
+        Self {
+            today,
+            trend_range,
+            data_version,
+            has_data: true,
+            active_days_7,
+            daily_average_30,
+            active_days_total,
+            month_headers,
+            trend_max,
+            trend_first,
+            trend_last,
+            trend_ratios,
+        }
+    }
+}
+
+fn prepare_reset_cards(
+    snapshot: &LimitsSnapshot,
+    now: DateTime<Utc>,
+) -> HashMap<Provider, Vec<PreparedResetCard>> {
+    let mut prepared = HashMap::new();
+    for item in &snapshot.providers {
+        let mut cards = item
+            .reset_cards
+            .iter()
+            .filter(|card| !card.is_expired(now))
+            .collect::<Vec<_>>();
+        if cards.is_empty() {
+            continue;
+        }
+        cards.sort_by_key(|card| card.expires_at);
+        prepared.insert(
+            item.provider,
+            cards
+                .into_iter()
+                .map(|card| PreparedResetCard {
+                    expires_label: SharedString::from(
+                        card.expires_at
+                            .with_timezone(&Local)
+                            .format("%-m/%d %H:%M")
+                            .to_string(),
+                    ),
+                    ratio: card.remaining_ratio(now).unwrap_or(1.0) as f32,
+                })
+                .collect(),
+        );
+    }
+    prepared
+}
+
 /// The popover content. It is the root view of its own window, so it draws
 /// the rounded surface and the arrow itself on a transparent background.
 pub(crate) struct MenuBarPanel {
     limit_store: Entity<LimitStore>,
+    limits: LimitsSnapshot,
+    limits_refreshing: bool,
+    prepared_resets: HashMap<Provider, Vec<PreparedResetCard>>,
     data: Option<PanelData>,
+    data_version: u64,
+    derived: PanelDerived,
     loading: bool,
     trend_range: TrendRange,
     heatmap: Entity<HeatmapView>,
     heatmap_cells: Rc<Vec<HeatmapCell>>,
     heatmap_day: NaiveDate,
+    heatmap_synced_dark: Option<bool>,
     currency: DisplayCurrency,
     rates: llmeter_collector::fx::ExchangeRates,
     arrow_x: f32,
@@ -296,6 +451,7 @@ pub(crate) struct MenuBarPanel {
 impl MenuBarPanel {
     pub(crate) fn new(
         limit_store: Entity<LimitStore>,
+        initial_data: Option<PanelData>,
         arrow_x: f32,
         currency: DisplayCurrency,
         rates: llmeter_collector::fx::ExchangeRates,
@@ -303,7 +459,14 @@ impl MenuBarPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let heatmap = cx.new(|_| HeatmapView::default().with_weeks(PANEL_HEATMAP_WEEKS));
-        let _subscription = cx.subscribe(&limit_store, |_, _, _, cx| cx.notify());
+        let (limits, limits_refreshing) = limit_store.read_with(cx, |store, _| {
+            (store.snapshot().clone(), store.refreshing())
+        });
+        let prepared_resets = prepare_reset_cards(&limits, Utc::now());
+        let _subscription = cx.subscribe(&limit_store, |this, store, _, cx| {
+            this.sync_limits(store.read(cx));
+            cx.notify();
+        });
         // The panel closes as soon as it stops being the key window: a click
         // elsewhere, another app coming to the front, or Escape.
         let _activation = cx.observe_window_activation(window, |this, window, _| {
@@ -313,35 +476,99 @@ impl MenuBarPanel {
                 window.remove_window();
             }
         });
+        let today = Local::now().date_naive();
+        let loading = initial_data.is_none();
+        let heatmap_cells = initial_data
+            .as_ref()
+            .map(|data| {
+                Rc::new(build_heatmap_cells(
+                    &data.heatmap_daily,
+                    &data.heatmap_models,
+                    today,
+                    PANEL_HEATMAP_WEEKS,
+                ))
+            })
+            .unwrap_or_else(|| Rc::new(Vec::new()));
+        let trend_range = TrendRange::default();
+        let derived = PanelDerived::compute(initial_data.as_ref(), trend_range, today, 0);
         Self {
             limit_store,
-            data: None,
-            loading: true,
-            trend_range: TrendRange::default(),
+            limits,
+            limits_refreshing,
+            prepared_resets,
+            data: initial_data,
+            data_version: 0,
+            derived,
+            loading,
+            trend_range,
             heatmap,
-            heatmap_cells: Rc::new(Vec::new()),
-            heatmap_day: Local::now().date_naive(),
+            heatmap_cells,
+            heatmap_day: today,
+            heatmap_synced_dark: None,
             currency,
             rates,
             arrow_x,
-            was_active: false,
+            was_active: window.is_window_active(),
             _subscription,
             _activation,
         }
     }
 
+    fn sync_limits(&mut self, store: &LimitStore) {
+        self.limits = store.snapshot().clone();
+        self.limits_refreshing = store.refreshing();
+        self.prepared_resets = prepare_reset_cards(&self.limits, Utc::now());
+    }
+
+    fn ensure_derived(&mut self, today: NaiveDate) {
+        if self.derived.today == today
+            && self.derived.trend_range == self.trend_range
+            && self.derived.data_version == self.data_version
+            && self.derived.has_data == self.data.is_some()
+        {
+            return;
+        }
+        self.derived = PanelDerived::compute(
+            self.data.as_ref(),
+            self.trend_range,
+            today,
+            self.data_version,
+        );
+    }
+
     pub(crate) fn apply_data(&mut self, data: PanelData, cx: &mut Context<Self>) {
         let today = Local::now().date_naive();
-        self.heatmap_cells = Rc::new(build_heatmap_cells(
-            &data.heatmap_daily,
-            &data.heatmap_models,
-            today,
-            PANEL_HEATMAP_WEEKS,
-        ));
-        self.heatmap_day = today;
+        let data_changed = self
+            .data
+            .as_ref()
+            .is_none_or(|previous| !previous.same_content(&data));
+        let should_notify = self.loading || data_changed || today != self.heatmap_day;
+        if data_changed || today != self.heatmap_day {
+            self.heatmap_cells = Rc::new(build_heatmap_cells(
+                &data.heatmap_daily,
+                &data.heatmap_models,
+                today,
+                PANEL_HEATMAP_WEEKS,
+            ));
+            self.heatmap_day = today;
+            self.heatmap_synced_dark = None;
+            self.data_version = self.data_version.wrapping_add(1);
+        }
         self.data = Some(data);
         self.loading = false;
-        cx.notify();
+        if should_notify {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data(&self) -> Option<&PanelData> {
+        self.data.as_ref()
     }
 
     pub(crate) fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
@@ -353,8 +580,7 @@ impl MenuBarPanel {
         usd.map(|usd| format_amount(usd, self.currency, &self.rates))
     }
 
-    fn sync_heatmap(&mut self, p: Palette, cx: &mut Context<Self>) -> Rc<Vec<HeatmapCell>> {
-        let today = Local::now().date_naive();
+    fn sync_heatmap(&mut self, today: NaiveDate, p: Palette, cx: &mut Context<Self>) {
         if today != self.heatmap_day && self.data.is_some() {
             if let Some(data) = &self.data {
                 self.heatmap_cells = Rc::new(build_heatmap_cells(
@@ -365,6 +591,10 @@ impl MenuBarPanel {
                 ));
             }
             self.heatmap_day = today;
+            self.heatmap_synced_dark = None;
+        }
+        if self.heatmap_synced_dark == Some(p.is_dark) {
+            return;
         }
         let colors = [
             heatmap_level_color(0, p),
@@ -375,8 +605,8 @@ impl MenuBarPanel {
         ];
         let cells = self.heatmap_cells.clone();
         self.heatmap
-            .update(cx, |heatmap, cx| heatmap.sync(cells.clone(), colors, cx));
-        cells
+            .update(cx, |heatmap, cx| heatmap.sync(cells, colors, cx));
+        self.heatmap_synced_dark = Some(p.is_dark);
     }
 
     fn refresh(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -396,8 +626,15 @@ impl MenuBarPanel {
         let headline = today
             .map(|tokens| t!("panel.today", tokens = compact_tokens(tokens).as_str()).to_string());
         h_flex()
+            .debug_selector(|| "panel-header".into())
+            .w_full()
+            .flex_shrink_0()
             .items_center()
             .gap(px(10.0))
+            .px(px(PANEL_BODY_PADDING_X))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(p.border.opacity(0.75))
             .child(
                 div()
                     .size(px(36.0))
@@ -434,7 +671,7 @@ impl MenuBarPanel {
                 Button::new("panel-refresh")
                     .ghost()
                     .small()
-                    .icon(IconName::Redo)
+                    .icon(IconName::RefreshCw)
                     .loading(refreshing || self.loading)
                     .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             )
@@ -445,32 +682,32 @@ impl MenuBarPanel {
         let today = self.data.as_ref().map(|data| data.today.total_tokens);
         let cards = [
             (
-                t!("panel.today_label").to_string(),
+                t!("panel.today_label"),
                 today,
                 self.data
                     .as_ref()
                     .and_then(|data| self.cost(data.today.estimated_cost_usd)),
             ),
             (
-                t!("panel.days_7").to_string(),
+                t!("panel.days_7"),
                 self.data.as_ref().map(|data| data.seven_days.total_tokens),
-                self.data
-                    .as_ref()
-                    .map(|data| t!("panel.active_days", count = data.active_days(7)).to_string()),
+                self.data.as_ref().map(|_| {
+                    t!("panel.active_days", count = self.derived.active_days_7).to_string()
+                }),
             ),
             (
-                t!("panel.days_30").to_string(),
+                t!("panel.days_30"),
                 self.data.as_ref().map(|data| data.thirty_days.total_tokens),
-                self.data.as_ref().map(|data| {
+                self.data.as_ref().map(|_| {
                     t!(
                         "panel.per_day",
-                        tokens = compact_tokens(data.daily_average()).as_str()
+                        tokens = compact_tokens(self.derived.daily_average_30).as_str()
                     )
                     .to_string()
                 }),
             ),
             (
-                t!("panel.total").to_string(),
+                t!("panel.total"),
                 self.data.as_ref().map(|data| data.all_time.total_tokens),
                 self.data
                     .as_ref()
@@ -616,15 +853,10 @@ impl MenuBarPanel {
             body = body.child(limit_row(window, p, now));
         }
 
-        let mut cards = item
-            .reset_cards
-            .iter()
-            .filter(|card| !card.is_expired(now))
-            .cloned()
-            .collect::<Vec<_>>();
-        cards.sort_by_key(|card| card.expires_at);
-        if !cards.is_empty() {
-            body = body.child(reset_cards_section(&cards, p, now));
+        if let Some(cards) = self.prepared_resets.get(&item.provider)
+            && !cards.is_empty()
+        {
+            body = body.child(reset_cards_section(cards, p));
         }
 
         if item.authorization_required {
@@ -726,53 +958,38 @@ impl MenuBarPanel {
             .into_any_element()
     }
 
-    fn render_activity(&mut self, p: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.sync_heatmap(p, cx);
-        let active = self
-            .data
-            .as_ref()
-            .map(|data| data.active_days(usize::MAX as u32));
+    fn render_activity(
+        &mut self,
+        today: NaiveDate,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        self.sync_heatmap(today, p, cx);
+        let active = self.data.as_ref().map(|_| self.derived.active_days_total);
         let cell = HEATMAP_CELL;
         let gap = HEATMAP_GAP;
-        let today = Local::now().date_naive();
-        let start = today
-            - Duration::days(i64::from(today.weekday().num_days_from_sunday()))
-            - Duration::days((PANEL_HEATMAP_WEEKS - 1) * 7);
         let mut month_grid = h_flex().gap(px(gap));
-        for week in 0..PANEL_HEATMAP_WEEKS {
-            let week_start = start + Duration::days(week * 7);
-            let month = if week == 0 {
-                (week_start.day() <= 14).then_some(week_start.month())
-            } else {
-                (0..7).find_map(|offset| {
-                    let date = week_start + Duration::days(offset);
-                    (date <= today && date.day() == 1).then_some(date.month())
-                })
-            };
-            month_grid = month_grid.child(
-                div().w(px(cell)).flex_shrink_0().child(
+        for &month in &self.derived.month_headers {
+            let mut slot = div().w(px(cell)).flex_shrink_0();
+            if let Some(month) = month {
+                slot = slot.child(
                     div()
                         .whitespace_nowrap()
                         .text_xs()
                         .text_color(p.muted_foreground)
-                        .child(
-                            month
-                                .map(|month| {
-                                    t!("overview.heatmap_month", month = month).to_string()
-                                })
-                                .unwrap_or_default(),
-                        ),
-                ),
-            );
+                        .child(t!("overview.heatmap_month", month = month).to_string()),
+                );
+            }
+            month_grid = month_grid.child(slot);
         }
         let weekday_labels = [
-            t!("overview.heatmap_sun").to_string(),
-            t!("overview.heatmap_mon").to_string(),
-            t!("overview.heatmap_tue").to_string(),
-            t!("overview.heatmap_wed").to_string(),
-            t!("overview.heatmap_thu").to_string(),
-            t!("overview.heatmap_fri").to_string(),
-            t!("overview.heatmap_sat").to_string(),
+            t!("overview.heatmap_sun"),
+            t!("overview.heatmap_mon"),
+            t!("overview.heatmap_tue"),
+            t!("overview.heatmap_wed"),
+            t!("overview.heatmap_thu"),
+            t!("overview.heatmap_fri"),
+            t!("overview.heatmap_sat"),
         ];
         let mut weekday_column = v_flex().gap(px(gap)).w(px(18.0)).flex_shrink_0();
         for label in weekday_labels {
@@ -856,25 +1073,14 @@ impl MenuBarPanel {
     }
 
     fn render_trend(&self, p: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let today = Local::now().date_naive();
-        let series = self
-            .data
-            .as_ref()
-            .map(|data| trend_series(data, self.trend_range, today))
-            .unwrap_or_default();
-        let max = series.iter().map(|point| point.tokens).max().unwrap_or(0);
-        let points = series.len();
+        let max = self.derived.trend_max;
+        let ratios = self.derived.trend_ratios.clone();
+        let points = ratios.len();
         let line = p.link;
         let fill_color = p.link.opacity(0.18);
-        let grid = p.border.opacity(0.8);
-        let first = series
-            .first()
-            .map(|point| point.label.clone())
-            .unwrap_or_default();
-        let last = series
-            .last()
-            .map(|point| point.label.clone())
-            .unwrap_or_default();
+        let grid = p.border.opacity(0.5);
+        let first = self.derived.trend_first.clone();
+        let last = self.derived.trend_last.clone();
         let ranges = [
             TrendRange::Day,
             TrendRange::Week,
@@ -887,127 +1093,129 @@ impl MenuBarPanel {
         let label_size = px(11.0);
         let label_height = px(14.0);
         let label_color = p.muted_foreground;
-        let chart = div().id("panel-trend-chart").w_full().h(px(150.0)).child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, cx| {
-                    // The plot spans the whole width. Scale labels sit just
-                    // above their dashed gridlines at the right edge, and the
-                    // first and last bucket labels sit under the baseline.
-                    let plot = Bounds {
-                        origin: point(bounds.origin.x, bounds.origin.y + px(14.0)),
-                        size: size(bounds.size.width, px(plot_height)),
-                    };
-                    let baseline = plot.origin.y + px(plot_height);
-                    let font = window.text_style().font();
-                    let paint_label = |text: &str,
-                                       x: Pixels,
-                                       top: Pixels,
-                                       align: TextAlign,
-                                       window: &mut Window,
-                                       cx: &mut App| {
-                        let text: SharedString = text.to_owned().into();
-                        let run = TextRun {
-                            len: text.len(),
-                            font: font.clone(),
-                            color: label_color,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
+        let chart = div()
+            .id("panel-trend-chart")
+            .debug_selector(|| "panel-trend-chart".into())
+            .w_full()
+            .h(px(150.0))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        if !bounds.intersects(&window.content_mask().bounds) {
+                            return;
+                        }
+                        // The plot spans the whole width. Scale labels sit just
+                        // above their gridlines at the right edge, and the first
+                        // and last bucket labels sit under the baseline.
+                        let plot = Bounds {
+                            origin: point(bounds.origin.x, bounds.origin.y + px(14.0)),
+                            size: size(bounds.size.width, px(plot_height)),
                         };
-                        let line = window
-                            .text_system()
-                            .shape_line(text, label_size, &[run], None);
-                        let origin = match align {
-                            TextAlign::Right => point(x - line.width(), top),
-                            _ => point(x, top),
+                        let baseline = plot.origin.y + px(plot_height);
+                        let font = window.text_style().font();
+                        let paint_label = |text: SharedString,
+                                           x: Pixels,
+                                           top: Pixels,
+                                           align: TextAlign,
+                                           window: &mut Window,
+                                           cx: &mut App| {
+                            let run = TextRun {
+                                len: text.len(),
+                                font: font.clone(),
+                                color: label_color,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let line =
+                                window
+                                    .text_system()
+                                    .shape_line(text, label_size, &[run], None);
+                            let origin = match align {
+                                TextAlign::Right => point(x - line.width(), top),
+                                _ => point(x, top),
+                            };
+                            let _ = line.paint(origin, label_height, align, None, window, cx);
                         };
-                        let _ = line.paint(origin, label_height, align, None, window, cx);
-                    };
-                    for fraction in [1.0_f64, 0.5, 0.0] {
-                        let y = baseline - px(plot_height * fraction as f32);
-                        let mut x = plot.origin.x;
-                        while x < plot.origin.x + plot.size.width {
-                            let dash = (plot.size.width - (x - plot.origin.x)).min(px(3.0));
+                        for fraction in [1.0_f64, 0.5, 0.0] {
+                            let y = baseline - px(plot_height * fraction as f32);
                             window.paint_quad(gpui::fill(
                                 Bounds {
-                                    origin: point(x, y),
-                                    size: size(dash, px(1.0)),
+                                    origin: point(plot.origin.x, y),
+                                    size: size(plot.size.width, px(1.0)),
                                 },
                                 grid,
                             ));
-                            x += px(6.0);
+                            let label: SharedString =
+                                compact_tokens((max as f64 * fraction) as u64).into();
+                            paint_label(
+                                label,
+                                plot.origin.x + plot.size.width,
+                                y - label_height - px(2.0),
+                                TextAlign::Right,
+                                window,
+                                cx,
+                            );
                         }
-                        let label = compact_tokens((max as f64 * fraction) as u64);
                         paint_label(
-                            &label,
+                            first.clone(),
+                            plot.origin.x,
+                            baseline + px(3.0),
+                            TextAlign::Left,
+                            window,
+                            cx,
+                        );
+                        paint_label(
+                            last.clone(),
                             plot.origin.x + plot.size.width,
-                            y - label_height - px(2.0),
+                            baseline + px(3.0),
                             TextAlign::Right,
                             window,
                             cx,
                         );
-                    }
-                    paint_label(
-                        &first,
-                        plot.origin.x,
-                        baseline + px(3.0),
-                        TextAlign::Left,
-                        window,
-                        cx,
-                    );
-                    paint_label(
-                        &last,
-                        plot.origin.x + plot.size.width,
-                        baseline + px(3.0),
-                        TextAlign::Right,
-                        window,
-                        cx,
-                    );
-                    if points == 0 {
-                        return;
-                    }
-                    let step = if points > 1 {
-                        plot.size.width / (points - 1) as f32
-                    } else {
-                        plot.size.width
-                    };
-                    let curve = series
-                        .iter()
-                        .enumerate()
-                        .map(|(index, entry)| {
-                            point(
-                                plot.origin.x + step * index as f32,
-                                baseline
-                                    - px(plot_height * entry.tokens as f64 as f32
-                                        / max.max(1) as f64 as f32),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    if let Ok(area) = trend_path(&curve, Some(baseline)) {
-                        window.paint_path(area, fill_color);
-                    }
-                    // The line is a thin band: GPUI paints filled paths
-                    // only, so stroke it as the area between two curves
-                    // offset by a pixel.
-                    let upper = curve
-                        .iter()
-                        .map(|p| point(p.x, p.y - px(1.0)))
-                        .collect::<Vec<_>>();
-                    let lower = curve
-                        .iter()
-                        .rev()
-                        .map(|p| point(p.x, p.y + px(1.0)))
-                        .collect::<Vec<_>>();
-                    let mut band = upper;
-                    band.extend(lower);
-                    if let Ok(band) = trend_path(&band, None) {
-                        window.paint_path(band, line);
-                    }
-                },
-            )
-            .size_full(),
-        );
+                        if points == 0 {
+                            return;
+                        }
+                        let step = if points > 1 {
+                            plot.size.width / (points - 1) as f32
+                        } else {
+                            plot.size.width
+                        };
+                        let curve = ratios
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &ratio)| {
+                                point(
+                                    plot.origin.x + step * index as f32,
+                                    baseline - px(plot_height * ratio),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        if let Ok(area) = trend_path(&curve, Some(baseline)) {
+                            window.paint_path(area, fill_color);
+                        }
+                        // The line is a thin band: GPUI paints filled paths
+                        // only, so stroke it as the area between two curves
+                        // offset by a pixel.
+                        let upper = curve
+                            .iter()
+                            .map(|p| point(p.x, p.y - px(1.0)))
+                            .collect::<Vec<_>>();
+                        let lower = curve
+                            .iter()
+                            .rev()
+                            .map(|p| point(p.x, p.y + px(1.0)))
+                            .collect::<Vec<_>>();
+                        let mut band = upper;
+                        band.extend(lower);
+                        if let Ok(band) = trend_path(&band, None) {
+                            window.paint_path(band, line);
+                        }
+                    },
+                )
+                .size_full(),
+            );
         v_flex()
             .w_full()
             .rounded_xl()
@@ -1076,6 +1284,7 @@ impl MenuBarPanel {
             .py(px(10.0))
             .border_t_1()
             .border_color(p.border)
+            .rounded_b(px(CORNER - 1.0))
             .bg(p.surface)
             .child(
                 Button::new("panel-open")
@@ -1215,12 +1424,12 @@ fn limit_row(window: &LimitWindow, p: Palette, now: DateTime<Utc>) -> gpui::AnyE
         .into_any_element()
 }
 
-fn reset_cards_section(cards: &[ResetCredit], p: Palette, now: DateTime<Utc>) -> gpui::AnyElement {
+fn reset_cards_section(cards: &[PreparedResetCard], p: Palette) -> gpui::AnyElement {
     let mut grid = v_flex().w_full().gap(px(6.0));
     for (pair_index, pair) in cards.chunks(2).enumerate() {
         let mut row = h_flex().w_full().gap(px(6.0));
         for (offset, card) in pair.iter().enumerate() {
-            row = row.child(reset_card_chip(pair_index * 2 + offset, card, p, now));
+            row = row.child(reset_card_chip(pair_index * 2 + offset, card, p));
         }
         if pair.len() == 1 && cards.len() > 1 {
             row = row.child(div().flex_1().min_w(px(0.0)));
@@ -1262,18 +1471,9 @@ fn reset_cards_section(cards: &[ResetCredit], p: Palette, now: DateTime<Utc>) ->
         .into_any_element()
 }
 
-fn reset_card_chip(
-    index: usize,
-    card: &ResetCredit,
-    p: Palette,
-    now: DateTime<Utc>,
-) -> gpui::AnyElement {
-    let expires = card
-        .expires_at
-        .with_timezone(&Local)
-        .format("%-m/%d %H:%M")
-        .to_string();
-    let ratio = card.remaining_ratio(now).unwrap_or(1.0) as f32;
+fn reset_card_chip(index: usize, card: &PreparedResetCard, p: Palette) -> gpui::AnyElement {
+    let expires = card.expires_label.clone();
+    let ratio = card.ratio;
     v_flex()
         .flex_1()
         .min_w(px(0.0))
@@ -1327,12 +1527,18 @@ fn reset_card_chip(
 impl Render for MenuBarPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::from_app(cx);
-        let (limits, refreshing) = self.limit_store.read_with(cx, |store, _| {
-            (store.snapshot().clone(), store.refreshing())
-        });
+        let today = Local::now().date_naive();
+        self.ensure_derived(today);
+        let refreshing = self.limits_refreshing;
         let surface = p.background;
         let border = p.border;
         let arrow_x = self.arrow_x;
+        let header = self.render_header(refreshing, p, cx);
+        let cards = self.render_cards(p);
+        let limits = self.render_limits(&self.limits, refreshing, p, cx);
+        let activity = self.render_activity(today, p, cx);
+        let trend = self.render_trend(p, cx);
+        let footer = self.render_footer(p);
 
         div()
             .size_full()
@@ -1355,49 +1561,53 @@ impl Render for MenuBarPanel {
                             .border_color(border)
                             .bg(surface)
                             .overflow_hidden()
+                            .child(header)
                             .child(
                                 div()
                                     .id("panel-scroll")
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .overflow_y_scroll()
+                                    .on_scroll(cx.listener(|this, _, _, cx| {
+                                        this.heatmap
+                                            .update(cx, |heatmap, cx| heatmap.clear_hover(cx));
+                                    }))
                                     .child(
                                         v_flex()
                                             .w_full()
                                             .px(px(PANEL_BODY_PADDING_X))
                                             .py(px(14.0))
                                             .gap(px(14.0))
-                                            .child(self.render_header(refreshing, p, cx))
-                                            .child(self.render_cards(p))
-                                            .child(self.render_limits(&limits, refreshing, p, cx))
-                                            .child(self.render_activity(p, cx))
-                                            .child(self.render_trend(p, cx)),
+                                            .child(cards)
+                                            .child(limits)
+                                            .child(activity)
+                                            .child(trend),
                                     ),
                             )
-                            .child(self.render_footer(p)),
+                            .child(footer),
                     )
-                    // Painted after the surface so it covers the border where
-                    // the arrow joins it.
+                    // Painted after the surface so it covers the top border
+                    // directly beneath the arrow without clipping its tip.
                     .child(
                         canvas(
                             move |_, _, _| (),
                             move |bounds, _, window, _| {
                                 let x = bounds.origin.x + px(arrow_x);
                                 let base = bounds.origin.y + px(ARROW_HEIGHT + 1.0);
-                                let tip = point(x, bounds.origin.y);
-                                let outer = gpui::PathBuilder::fill();
-                                let mut path = outer;
-                                path.move_to(point(x - px(ARROW_HALF + 1.0), base));
-                                path.line_to(point(x + px(ARROW_HALF + 1.0), base));
-                                path.line_to(point(tip.x, tip.y - px(1.0)));
-                                path.close();
-                                if let Ok(path) = path.build() {
+                                let outer_tip = point(x, bounds.origin.y);
+                                let inner_tip = point(x, bounds.origin.y + px(1.4));
+                                let mut outer = gpui::PathBuilder::fill();
+                                outer.move_to(point(x - px(ARROW_HALF + 1.0), base));
+                                outer.line_to(point(x + px(ARROW_HALF + 1.0), base));
+                                outer.line_to(outer_tip);
+                                outer.close();
+                                if let Ok(path) = outer.build() {
                                     window.paint_path(path, border);
                                 }
                                 let mut inner = gpui::PathBuilder::fill();
                                 inner.move_to(point(x - px(ARROW_HALF), base));
                                 inner.line_to(point(x + px(ARROW_HALF), base));
-                                inner.line_to(tip);
+                                inner.line_to(inner_tip);
                                 inner.close();
                                 if let Ok(path) = inner.build() {
                                     window.paint_path(path, surface);
@@ -1491,6 +1701,7 @@ mod tests {
             let store = cx.new(|cx| LimitStore::new(database.clone(), cx));
             MenuBarPanel::new(
                 store,
+                None,
                 120.0,
                 DisplayCurrency::default(),
                 Default::default(),
@@ -1577,13 +1788,154 @@ mod tests {
         let today = Local::now().date_naive();
         let mut data = PanelData::default();
         data.thirty_days.total_tokens = 3_000_000;
-        assert_eq!(data.daily_average(), 100_000);
+
+        let empty = PanelDerived::compute(Some(&data), TrendRange::Day, today, 0);
+        assert_eq!(empty.active_days_7, 0);
+        assert_eq!(empty.active_days_total, 0);
+        assert_eq!(empty.daily_average_30, 100_000);
+
         data.daily = vec![day(&today.format("%Y-%m-%d").to_string(), 1_000)];
-        assert_eq!(data.active_days(7), 1);
-        assert_eq!(data.daily_average(), 3_000_000);
+        let one_day = PanelDerived::compute(Some(&data), TrendRange::Day, today, 1);
+        assert_eq!(one_day.active_days_7, 1);
+        assert_eq!(one_day.active_days_total, 1);
+        assert_eq!(one_day.daily_average_30, 3_000_000);
+
         let ten_days_span = today - Duration::days(9);
         data.daily
             .push(day(&ten_days_span.format("%Y-%m-%d").to_string(), 1_000));
-        assert_eq!(data.daily_average(), 300_000);
+        let ten_days = PanelDerived::compute(Some(&data), TrendRange::Day, today, 2);
+        assert_eq!(ten_days.active_days_7, 1);
+        assert_eq!(ten_days.active_days_total, 2);
+        assert_eq!(ten_days.daily_average_30, 300_000);
+    }
+
+    fn setup_scrollable_panel(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<MenuBarPanel>, &mut gpui::VisualTestContext) {
+        use gpui::AppContext;
+        use llmeter_core::{LimitWindow, LimitsSnapshot, Provider, ProviderLimits, ResetCredit};
+        use llmeter_storage::Database;
+
+        let database = Database::open_in_memory().expect("in-memory database");
+        cx.update(gpui_component::init);
+        let (panel, cx) = cx.add_window_view(|window, cx| {
+            let store = cx.new(|cx| LimitStore::new(database.clone(), cx));
+            MenuBarPanel::new(
+                store,
+                None,
+                270.0,
+                DisplayCurrency::default(),
+                Default::default(),
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(PANEL_WIDTH), px(PANEL_HEIGHT)));
+        let now = Utc::now();
+        let reset_at = now + Duration::hours(3);
+        let providers = [Provider::Codex, Provider::ZCode, Provider::Antigravity]
+            .into_iter()
+            .map(|provider| ProviderLimits {
+                provider,
+                configured: true,
+                plan: Some("Plus".into()),
+                windows: vec![
+                    LimitWindow::new("five_hour", 42.0),
+                    LimitWindow::new("seven_day", 60.0),
+                ],
+                reset_cards: (0..4)
+                    .map(|index| ResetCredit {
+                        granted_at: Some(now - Duration::days(1)),
+                        expires_at: reset_at + Duration::days(index),
+                        title: String::new(),
+                    })
+                    .collect(),
+                captured_at: now,
+                ..ProviderLimits::not_configured(provider, now)
+            })
+            .collect();
+        let limits = LimitsSnapshot {
+            fetched_at: Some(now),
+            providers,
+        };
+        let mut data = PanelData::default();
+        data.today.total_tokens = 30_810_000;
+        data.seven_days.total_tokens = 450_910_000;
+        data.thirty_days.total_tokens = 1_780_000_000;
+        data.all_time.total_tokens = 10_930_000_000;
+        data.all_time.estimated_cost_usd = Some(14_500.0);
+        data.daily = (0..180)
+            .map(|back| {
+                let date = Local::now().date_naive() - Duration::days(back);
+                day(
+                    &date.format("%Y-%m-%d").to_string(),
+                    1_000_000 * ((back % 17) as u64 + 1),
+                )
+            })
+            .collect();
+        data.heatmap_daily = data.daily.clone();
+        panel.update(cx, |panel, cx| {
+            panel.limit_store.update(cx, |store, cx| {
+                store.apply(crate::limit_store::LimitUpdate::All(limits), cx)
+            });
+            panel.apply_data(data, cx);
+        });
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+        (panel, cx)
+    }
+
+    #[gpui::test]
+    fn panel_scrolls_body_while_keeping_header_fixed(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = setup_scrollable_panel(cx);
+        let header_before = cx.debug_bounds("panel-header").unwrap().origin.y;
+        let chart_before = cx.debug_bounds("panel-trend-chart").unwrap().origin.y;
+        cx.simulate_event(gpui::ScrollEvent {
+            position: point(px(270.0), px(300.0)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let header_after = cx.debug_bounds("panel-header").unwrap().origin.y;
+        let chart_after = cx.debug_bounds("panel-trend-chart").unwrap().origin.y;
+        assert_eq!(header_after, header_before, "panel header must stay fixed");
+        assert!(
+            chart_after < chart_before,
+            "panel scroll must move content upward"
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "manual scroll performance guard; see README"]
+    fn panel_scroll_frame_budget(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = setup_scrollable_panel(cx);
+        let started = std::time::Instant::now();
+        for frame in 0..60 {
+            let delta = if frame < 30 { -16.0 } else { 16.0 };
+            cx.simulate_event(gpui::ScrollEvent {
+                position: point(px(270.0), px(300.0)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+        let elapsed = started.elapsed();
+        eprintln!("60 panel scroll steps (event dispatch + draw): {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "60 panel scroll inputs exceeded the 1-second CPU frame budget"
+        );
     }
 }

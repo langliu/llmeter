@@ -163,7 +163,7 @@ pub(crate) fn sessions_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
                 .child(
                     Button::new("refresh-sessions")
                         .outline()
-                        .icon(IconName::Redo)
+                        .icon(IconName::RefreshCw)
                         .label(format!("{visible_count} / {total_count}"))
                         .tooltip(t!("sessions.refresh").to_string())
                         .on_click(cx.listener(|view, _, _, cx| view.refresh_sessions(cx))),

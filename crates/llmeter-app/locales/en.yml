@@ -12,6 +12,8 @@ header:
   today: "Today"
 overview:
   subtitle: "Usage and activity across your coding agents"
+  load_failed: "Couldn’t read local usage data."
+  retry: "Try again"
   estimated_cost: "Estimated cost"
   today: "Today"
   days_7: "7 Days"
@@ -80,7 +82,7 @@ providers:
   detection_unavailable: "Provider detection unavailable"
 limits:
   title: "Limits"
-  subtitle: "Account limits for Claude Code, Codex, Cursor, Qoder, Grok, and TRAE."
+  subtitle: "Live account limits and reset cycles across your signed-in coding agents."
   refresh: "Refresh"
   refreshing: "Refreshing"
   checking: "Checking"
@@ -99,6 +101,7 @@ limits:
   cached_warning: "The live request failed; showing the last successful result."
   updated: "Updated %{time}"
   resets_in: "Resets in %{time}"
+  remaining: "%{percent} left"
   reset_title: "Reset cards"
   reset_card: "Reset"
   privacy_note: "Credentials are read only from local app or CLI login state and sent directly to the provider. LLMeter never stores access tokens."

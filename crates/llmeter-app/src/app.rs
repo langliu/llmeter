@@ -27,7 +27,7 @@ use crate::{
         LIMIT_ALERTS_SETTING, LimitAlert, LimitStore, LimitStoreEvent, post_system_notification,
     },
     shell::{AppShellGlobal, MENU_BAR_SETTING, setting_flag},
-    state::{OverviewRangeSnapshot, UiSnapshot, local_midnight},
+    state::{DashboardCache, OverviewRangeSnapshot, UiSnapshot, local_midnight},
     views::dashboard::{DashboardPage, HeatmapView, dashboard},
     views::palette::Palette,
     views::sessions::{
@@ -216,6 +216,7 @@ pub struct LLMeterView {
     pending_alert_toasts: Vec<LimitAlert>,
     pub(crate) menu_bar_enabled: bool,
     pub(crate) snapshot: UiSnapshot,
+    dashboard_cache: Option<DashboardCache>,
     pub(crate) active_page: DashboardPage,
     pub(crate) session_provider: SessionProviderFilter,
     pub(crate) session_range: SessionRangeFilter,
@@ -309,36 +310,46 @@ impl LLMeterView {
                 })
                 .ok();
         }
-        let today = Local::now().date_naive();
+        let now = Local::now();
+        let today = now.date_naive();
         let overview_period = OverviewPeriod::default();
         let overview_custom_range = (today, today);
-        let (overview_start, overview_end) =
-            overview_period.bounds(Local::now(), overview_custom_range);
         let initial_session_providers = repository.get_session_providers().unwrap_or_default();
         let database_path = repository.database().path().to_path_buf();
-        let (snapshot, has_session_count) = if cfg!(test) {
-            // Tests drive the view synchronously and expect real data.
-            let detections = collector.detect_all();
-            match UiSnapshot::load(
-                &repository,
-                overview_start,
-                overview_end,
-                SessionLoad::Count,
-            ) {
-                Ok(snapshot) => (snapshot.with_detections(detections), true),
+        let dashboard_cache = cx
+            .try_global::<AppShellGlobal>()
+            .map(|shell| shell.0.read(cx).dashboard_cache.clone());
+        let cached_snapshot = dashboard_cache.as_ref().and_then(|cache| {
+            cache
+                .borrow()
+                .as_ref()
+                .filter(|snapshot| {
+                    snapshot.today_start == Some(local_midnight(today))
+                        && snapshot.database_path == database_path
+                })
+                .cloned()
+        });
+        let (snapshot, has_session_count) = if let Some(snapshot) = cached_snapshot {
+            (snapshot, false)
+        } else {
+            // Seed the first frame from indexed usage, without waiting for collection.
+            let (start, end) = overview_period.bounds(now, overview_custom_range);
+            match UiSnapshot::load(&repository, now, start, end, SessionLoad::Count) {
+                Ok(snapshot) => {
+                    if let Some(cache) = &dashboard_cache {
+                        *cache.borrow_mut() = Some(snapshot.clone());
+                    }
+                    (snapshot, true)
+                }
                 Err(error) => {
+                    tracing::warn!(%error, "snapshot query failed");
                     let mut fallback = UiSnapshot::empty(database_path);
                     fallback
                         .warnings
-                        .push(format!("database query failed: {error}"));
+                        .push(format!("{SNAPSHOT_LOAD_ERROR_PREFIX}: {error}"));
                     (fallback, false)
                 }
             }
-        } else {
-            // First paint must not wait for provider probing and the full
-            // dashboard query set; the background reload started below fills
-            // in the real data and the pending states cover the gap.
-            (UiSnapshot::empty(database_path), false)
         };
         let overview_date_range = cx.new(|cx| {
             let mut picker = DatePickerState::range(window, cx).date_format("%Y-%m-%d");
@@ -405,6 +416,7 @@ impl LLMeterView {
             pending_alert_toasts: Vec::new(),
             menu_bar_enabled,
             snapshot,
+            dashboard_cache,
             active_page: DashboardPage::Overview,
             session_provider: SessionProviderFilter::All,
             session_range: SessionRangeFilter::All,
@@ -518,6 +530,10 @@ impl LLMeterView {
         self.currency = currency;
         let database = self.collector.engine().database().clone();
         let _ = database.set_setting(CURRENCY_SETTING, currency.as_str());
+        if let Some(shell) = cx.try_global::<AppShellGlobal>() {
+            let shell = shell.0.clone();
+            shell.update(cx, |shell, cx| shell.refresh_status_bar(cx));
+        }
         cx.notify();
     }
 
@@ -541,6 +557,10 @@ impl LLMeterView {
         let database = self.collector.engine().database().clone();
         let _ = database.set_setting("locale", preference.as_str());
         i18n::apply(preference);
+        if let Some(shell) = cx.try_global::<AppShellGlobal>() {
+            let shell = shell.0.clone();
+            shell.update(cx, |shell, cx| shell.refresh_status_bar(cx));
+        }
         cx.notify();
     }
 
@@ -1234,7 +1254,11 @@ impl LLMeterView {
         changed
     }
 
-    fn reload_snapshot(&mut self, sync: Option<(chrono::DateTime<Utc>, Vec<String>)>) {
+    pub(crate) fn snapshot_refreshing(&self) -> bool {
+        self.snapshot_generation != self.applied_snapshot_generation
+    }
+
+    pub(crate) fn reload_snapshot(&mut self, sync: Option<(chrono::DateTime<Utc>, Vec<String>)>) {
         let refresh_session_count = sync.is_some() || !self.has_session_count;
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
         let update_meta = (
@@ -1243,94 +1267,73 @@ impl LLMeterView {
             self.snapshot_generation,
             self.overview_generation,
         );
-        if cfg!(test) {
-            if let Some(snapshot) = self.load_snapshot(refresh_session_count) {
-                self.apply_snapshot(SnapshotUpdate {
-                    snapshot: Some(snapshot),
-                    load_error: None,
-                    sync,
-                    refresh_session_count,
-                    period: update_meta.0,
-                    custom_range: update_meta.1,
-                    generation: update_meta.2,
-                    overview_generation: update_meta.3,
-                });
+        let collector = self.collector.clone();
+        let now = Local::now();
+        let (overview_start, overview_end) =
+            self.overview_period.bounds(now, self.overview_custom_range);
+        let load = move || {
+            let repository = UsageRepository::new(collector.engine().database().clone());
+            let (snapshot, load_error) = match UiSnapshot::load(
+                &repository,
+                now,
+                overview_start,
+                overview_end,
+                if refresh_session_count {
+                    SessionLoad::Count
+                } else {
+                    SessionLoad::Skip
+                },
+            ) {
+                Ok(snapshot) => {
+                    let detections = if !cfg!(test) && sync.is_some() {
+                        collector.refresh_detections()
+                    } else {
+                        collector.cached_detections()
+                    };
+                    (Some(snapshot.with_detections(detections)), None)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "snapshot query failed");
+                    (None, Some(format!("{SNAPSHOT_LOAD_ERROR_PREFIX}: {error}")))
+                }
+            };
+            SnapshotUpdate {
+                snapshot,
+                load_error,
+                sync,
+                refresh_session_count,
+                period: update_meta.0,
+                custom_range: update_meta.1,
+                generation: update_meta.2,
+                overview_generation: update_meta.3,
             }
+        };
+        if cfg!(test) {
+            self.apply_snapshot(load());
             return;
         }
-        let collector = self.collector.clone();
         let sender = self.snapshot_sender.clone();
-        let (overview_start, overview_end) = self
-            .overview_period
-            .bounds(Local::now(), self.overview_custom_range);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("llmeter-snapshot".into())
             .spawn(move || {
-                let repository = UsageRepository::new(collector.engine().database().clone());
-                let refresh_detections = sync.is_some();
-                let update = match UiSnapshot::load(
-                    &repository,
-                    overview_start,
-                    overview_end,
-                    if refresh_session_count {
-                        SessionLoad::Count
-                    } else {
-                        SessionLoad::Skip
-                    },
-                ) {
-                    Ok(snapshot) => SnapshotUpdate {
-                        snapshot: Some(snapshot.with_detections(if refresh_detections {
-                            collector.refresh_detections()
-                        } else {
-                            collector.cached_detections()
-                        })),
-                        load_error: None,
-                        sync,
-                        refresh_session_count,
-                        period: update_meta.0,
-                        custom_range: update_meta.1,
-                        generation: update_meta.2,
-                        overview_generation: update_meta.3,
-                    },
-                    Err(error) => {
-                        tracing::warn!(error = %error, "snapshot query failed");
-                        SnapshotUpdate {
-                            snapshot: None,
-                            load_error: Some(format!("{SNAPSHOT_LOAD_ERROR_PREFIX}: {error}")),
-                            sync,
-                            refresh_session_count,
-                            period: update_meta.0,
-                            custom_range: update_meta.1,
-                            generation: update_meta.2,
-                            overview_generation: update_meta.3,
-                        }
-                    }
-                };
-                let _ = sender.send(update);
-            })
-            .ok();
+                let _ = sender.send(load());
+            });
+        if let Err(error) = worker {
+            tracing::warn!(%error, "could not start dashboard query");
+            self.apply_snapshot(SnapshotUpdate {
+                snapshot: None,
+                load_error: Some(format!("{SNAPSHOT_LOAD_ERROR_PREFIX}: {error}")),
+                sync: None,
+                refresh_session_count,
+                period: update_meta.0,
+                custom_range: update_meta.1,
+                generation: update_meta.2,
+                overview_generation: update_meta.3,
+            });
+        }
         if self.active_page == DashboardPage::Sessions {
             self.reload_filtered_sessions();
         }
-    }
-
-    fn load_snapshot(&self, refresh_session_count: bool) -> Option<UiSnapshot> {
-        let repository = UsageRepository::new(self.collector.engine().database().clone());
-        let (overview_start, overview_end) = self
-            .overview_period
-            .bounds(Local::now(), self.overview_custom_range);
-        let snapshot = UiSnapshot::load(
-            &repository,
-            overview_start,
-            overview_end,
-            if refresh_session_count {
-                SessionLoad::Count
-            } else {
-                SessionLoad::Skip
-            },
-        )
-        .ok()?;
-        Some(snapshot.with_detections(self.collector.cached_detections()))
     }
 
     fn apply_snapshot(&mut self, update: SnapshotUpdate) -> bool {
@@ -1396,6 +1399,13 @@ impl LLMeterView {
             snapshot.session_count = self.snapshot.session_count;
         }
 
+        // New windows start on Day; never put another period's charts under that label.
+        if period == OverviewPeriod::Day
+            && let Some(cache) = &self.dashboard_cache
+        {
+            *cache.borrow_mut() = Some(snapshot.clone());
+        }
+
         let range_matches = period == self.overview_period
             && (period != OverviewPeriod::Custom || custom_range == self.overview_custom_range);
         let overview_is_current = overview_generation >= self.applied_overview_generation;
@@ -1438,7 +1448,8 @@ fn snapshot_data_equivalent(left: &UiSnapshot, right: &UiSnapshot) -> bool {
     // empty list and apply_snapshot carries the old one across, so comparing
     // it here would compare the old list with itself. Real session-list
     // changes arrive through the separately gated session-update path.
-    left.today == right.today
+    left.today_start == right.today_start
+        && left.today == right.today
         && left.seven_days == right.seven_days
         && left.thirty_days == right.thirty_days
         && left.overview_range == right.overview_range
@@ -1493,7 +1504,7 @@ mod tests {
 
     use super::{
         CURRENCY_SETTING, DisplayCurrency, LLMeterView, LocalePreference, OverviewPeriod,
-        OverviewProviderFilter, SnapshotUpdate,
+        OverviewProviderFilter, SnapshotUpdate, UiSnapshot,
     };
     use crate::limit_store::LimitStore;
     use crate::views::dashboard::DashboardPage;
@@ -1505,7 +1516,9 @@ mod tests {
     };
     use gpui_component::{ActiveTheme, Root, WindowExt};
     use llmeter_collector::Collector;
-    use llmeter_core::{LimitSource, LimitWindow, Provider, ProviderLimits, ResetCredit};
+    use llmeter_core::{
+        LimitSource, LimitWindow, Provider, ProviderLimits, ResetCredit, UsageEvent,
+    };
     use llmeter_storage::{Database, ModelUsage, ProviderUsage, SessionSummary};
 
     fn scroll(
@@ -1900,6 +1913,91 @@ mod tests {
             custom_end.with_timezone(&Local).date_naive(),
             NaiveDate::from_ymd_opt(2026, 7, 6).expect("exclusive day after custom end")
         );
+    }
+
+    #[gpui::test]
+    fn overview_first_frame_shows_already_indexed_usage(cx: &mut TestAppContext) {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .insert_usage_events(&[UsageEvent {
+                id: "indexed-usage".into(),
+                provider: Provider::Codex,
+                model: Some("gpt-5".into()),
+                session_id: Some("session-1".into()),
+                project_path: None,
+                project_name: None,
+                timestamp: Utc::now(),
+                input_tokens: 42,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 42,
+                reported_cost_usd: None,
+                estimated_cost_usd: None,
+                source_file: None,
+                source_event_id: None,
+                snapshot_scope: None,
+            }])
+            .unwrap();
+        let collector = Collector::new(database);
+        cx.update(gpui_component::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            LLMeterView::new(
+                collector.clone(),
+                test_limit_store(&collector, cx),
+                window,
+                cx,
+            )
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.snapshot.overview_range.overview.total_tokens, 42);
+            assert_eq!(view.snapshot.session_count, 1);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("overview-summary").is_some());
+        assert!(cx.debug_bounds("overview-retry-control").is_none());
+    }
+
+    #[gpui::test]
+    fn overview_initial_error_does_not_render_zero_usage_and_retry_can_show_real_zeros(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = setup_sessions_page(cx);
+        view.update(cx, |view, _| {
+            view.active_page = DashboardPage::Overview;
+            view.snapshot = UiSnapshot::empty(view.snapshot.database_path.clone());
+            view.has_session_count = false;
+        });
+        view.update(cx, |view, cx| {
+            assert!(view.apply_snapshot(SnapshotUpdate {
+                snapshot: None,
+                load_error: Some("snapshot query failed: locked".into()),
+                sync: None,
+                refresh_session_count: true,
+                period: OverviewPeriod::Day,
+                custom_range: view.overview_custom_range,
+                generation: 0,
+                overview_generation: 0,
+            }));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("overview-summary").is_none());
+        let retry = cx
+            .debug_bounds("overview-retry-control")
+            .expect("retry button");
+        cx.simulate_click(retry.center(), Modifiers::default());
+        assert!(
+            view.read_with(cx, |view, _| view.snapshot.today_start.is_some()
+                && view.snapshot.today.total_tokens == 0)
+        );
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("overview-summary").is_some());
     }
 
     #[gpui::test]

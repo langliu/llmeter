@@ -8,7 +8,7 @@ use gpui::{
     canvas, deferred, div, fill, point, prelude::*, px, relative, rgb, size, svg,
 };
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Selectable, TITLE_BAR_HEIGHT,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, TITLE_BAR_HEIGHT,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     date_picker::DatePicker,
     h_flex, v_flex,
@@ -118,11 +118,21 @@ pub fn dashboard(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl Into
     );
 
     div()
+        .relative()
         .flex()
         .size_full()
         .bg(p.background)
         .child(sidebar(view, active_page, cx))
         .child(main)
+        // Keep the empty top padding draggable even when the page scrolls.
+        .child(
+            window_grip("top-grip")
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .h_6(),
+        )
 }
 
 fn providers_page(view: &LLMeterView, snapshot: &UiSnapshot, p: Palette) -> gpui::AnyElement {
@@ -204,6 +214,37 @@ fn overview_page(
     p: Palette,
     cx: &mut Context<LLMeterView>,
 ) -> gpui::AnyElement {
+    let heading = page_heading(
+        t!("nav.overview").to_string(),
+        t!("overview.subtitle").to_string(),
+        p,
+    );
+    if snapshot.today_start.is_none() {
+        return v_flex()
+            .gap_4()
+            .px_6()
+            .child(heading)
+            .child(
+                surface_card(p).child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(empty_state(t!("overview.load_failed").to_string(), p))
+                        .child(
+                            Button::new("overview-retry")
+                                .debug_selector(|| "overview-retry-control".into())
+                                .outline()
+                                .label(t!("overview.retry").to_string())
+                                .disabled(view.snapshot_refreshing())
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.reload_snapshot(None);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            )
+            .into_any_element();
+    }
     let range = &snapshot.overview_range;
     let model_total = snapshot
         .overview_range
@@ -643,11 +684,7 @@ fn overview_page(
                 .items_center()
                 .justify_between()
                 .gap_4()
-                .child(page_heading(
-                    t!("nav.overview").to_string(),
-                    t!("overview.subtitle").to_string(),
-                    p,
-                ))
+                .child(heading)
                 .child(overview_period_filter(view, p, cx)),
         )
         .child(stats)
@@ -1815,6 +1852,7 @@ pub(crate) struct HeatmapCellsCache {
 /// does not thrash 140+ stateful hover/tooltip elements.
 pub(crate) struct HeatmapView {
     cells: Rc<Vec<HeatmapCell>>,
+    levels: Rc<Vec<usize>>,
     colors: [Hsla; 5],
     hover: Option<usize>,
     weeks: i64,
@@ -1824,6 +1862,7 @@ impl Default for HeatmapView {
     fn default() -> Self {
         Self {
             cells: Rc::new(Vec::new()),
+            levels: Rc::new(Vec::new()),
             colors: [gpui::black(); 5],
             hover: None,
             weeks: HEATMAP_WEEKS,
@@ -1845,8 +1884,13 @@ impl HeatmapView {
         colors: [Hsla; 5],
         cx: &mut Context<Self>,
     ) {
-        if self.cells.as_ref() != cells.as_ref() || self.colors != colors {
-            self.cells = cells;
+        let cells_changed =
+            !Rc::ptr_eq(&self.cells, &cells) && self.cells.as_ref() != cells.as_ref();
+        if cells_changed || self.colors != colors {
+            if cells_changed {
+                self.levels = Rc::new(cells.iter().map(|item| item.level).collect());
+                self.cells = cells;
+            }
             self.colors = colors;
             cx.notify();
         }
@@ -1867,7 +1911,7 @@ impl Render for HeatmapView {
         let width = px(weeks as f32 * cell + (weeks - 1) as f32 * gap);
         let height = px(7.0 * cell + 6.0 * gap);
         let colors = self.colors;
-        let levels = self.cells.iter().map(|item| item.level).collect::<Vec<_>>();
+        let levels = self.levels.clone();
         let grid_bounds = Rc::new(Cell::new(Bounds {
             origin: point(px(0.0), px(0.0)),
             size: size(width, height),
@@ -1886,9 +1930,15 @@ impl Render for HeatmapView {
                         move |bounds, _, _| grid_bounds.set(bounds)
                     },
                     move |bounds, _, window, _| {
-                        let hovered =
-                            heatmap_hit_index(window.mouse_position(), bounds, cell, gap, weeks)
-                                .filter(|index| *index < levels.len());
+                        if !bounds.intersects(&window.content_mask().bounds) {
+                            return;
+                        }
+                        let mouse = window.mouse_position();
+                        let hovered = bounds
+                            .contains(&mouse)
+                            .then(|| heatmap_hit_index(mouse, bounds, cell, gap, weeks))
+                            .flatten()
+                            .filter(|index| *index < levels.len());
                         for (index, level) in levels.iter().copied().enumerate() {
                             let week = (index / 7) as f32;
                             let weekday = (index % 7) as f32;

@@ -109,18 +109,20 @@ impl PanelAnchor {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use block2::RcBlock;
     use gpui::AsyncApp;
     use objc2::rc::Retained;
-    use objc2::runtime::NSObject;
+    use objc2::runtime::{AnyObject, Bool, NSObject};
     use objc2::{
         AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
     };
     use objc2_app_kit::{
-        NSColor, NSFont, NSImage, NSImageView, NSLayoutAttribute, NSStackView, NSStatusBar,
-        NSStatusItem, NSTextField, NSUserInterfaceLayoutOrientation, NSVariableStatusItemLength,
-        NSView,
+        NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSStatusBar,
+        NSStatusItem, NSStringDrawing, NSView, NSWindowStyleMask,
     };
-    use objc2_foundation::{NSArray, NSData, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{
+        NSAttributedStringKey, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString,
+    };
     use rust_i18n::t;
 
     use super::{MenuCommand, StatusLine};
@@ -165,139 +167,168 @@ mod platform {
         }
     }
 
-    define_class!(
-        // Holds the status item's controls but never takes the click, so the
-        // status bar button below it keeps its highlight and action.
-        #[unsafe(super(NSView))]
-        #[thread_kind = MainThreadOnly]
-        #[name = "LLMeterStatusContainer"]
-        #[ivars = StatusContainerIvars]
-        struct StatusContainer;
-
-        impl StatusContainer {
-            #[unsafe(method_id(hitTest:))]
-            fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
-                None
-            }
-
-            #[unsafe(method(isOpaque))]
-            fn is_opaque(&self) -> bool {
-                false
-            }
-        }
-    );
-
-    /// Keeps a retain on the controls so they live as long as the item.
-    struct StatusContainerIvars {
-        fields: StatusFields,
-    }
-
-    impl StatusContainer {
-        fn fields(&self) -> &StatusFields {
-            &self.ivars().fields
-        }
-
-        fn new(mtm: MainThreadMarker, frame: NSRect, fields: StatusFields) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(StatusContainerIvars { fields });
-            let view: Retained<Self> = unsafe { msg_send![super(this), init] };
-            view.setFrame(frame);
-            view
-        }
-    }
-
     /// Font weights as AppKit's `NSFontWeight` values.
-    const WEIGHT_REGULAR: f64 = 0.0;
+    const WEIGHT_MEDIUM: f64 = 0.23;
     const WEIGHT_BOLD: f64 = 0.4;
+    /// Opacity applied to `NSColor::labelColor()` for the small caption line.
+    /// `secondaryLabelColor()` resolves to a dim non-vibrant gray inside a
+    /// non-template `NSImage`, which nearly disappears on translucent dark
+    /// menu bars; translucent `labelColor()` stays crisp on both light and
+    /// dark menu bars.
+    const CAPTION_ALPHA: f64 = 0.80;
     /// Size of the app icon, in points.
     const ICON_SIZE: f64 = 18.0;
+    const PADDING_X: f64 = 6.0;
+    const ITEM_SPACING: f64 = 7.0;
+    /// Tight overlap between the bold metric line and its small caption so both
+    /// fit cleanly inside macOS's 22pt menu bar without clipping.
+    const LINE_OVERLAP: f64 = 3.0;
 
-    /// The status item's controls, updated in place when the numbers change.
-    struct StatusFields {
-        stack: Retained<NSStackView>,
-        tokens: Retained<NSTextField>,
-        cost: Retained<NSTextField>,
-    }
-
-    impl StatusFields {
-        fn new(mtm: MainThreadMarker) -> Self {
-            let label_color = NSColor::labelColor();
-            let caption_color = NSColor::secondaryLabelColor();
-            let (tokens_block, tokens) = metric_block(
-                "",
-                &t!("menu_bar.tokens"),
-                &label_color,
-                &caption_color,
-                mtm,
-            );
-            let (cost_block, cost) =
-                metric_block("", &t!("menu_bar.cost"), &label_color, &caption_color, mtm);
-
-            let icon = app_icon_view(mtm);
-            let views: Vec<&NSView> = vec![&icon, &tokens_block, &cost_block];
-            let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(&views), mtm);
-            stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
-            stack.setAlignment(NSLayoutAttribute::CenterY);
-            stack.setSpacing(7.0);
-            stack.setEdgeInsets(NSEdgeInsets {
-                top: 0.0,
-                left: 6.0,
-                bottom: 0.0,
-                right: 6.0,
-            });
-
-            Self {
-                stack,
-                tokens,
-                cost,
-            }
-        }
-
-        fn update(&self, status: &StatusLine) {
-            self.tokens
-                .setStringValue(&NSString::from_str(&status.tokens));
-            self.cost
-                .setStringValue(&NSString::from_str(status.cost.as_deref().unwrap_or("")));
-        }
-
-        /// The width the status item needs for its current content.
-        fn width(&self) -> f64 {
-            self.stack.fittingSize().width
-        }
-    }
-
-    /// A bold number over a small caption, as in the reference item.
-    fn metric_block(
-        value: &str,
-        caption: &str,
-        value_color: &NSColor,
-        caption_color: &NSColor,
-        mtm: MainThreadMarker,
-    ) -> (Retained<NSStackView>, Retained<NSTextField>) {
-        let value = label(value, 12.5, WEIGHT_BOLD, value_color, mtm);
-        let caption = label(caption, 8.5, WEIGHT_REGULAR, caption_color, mtm);
-        let texts: Vec<&NSView> = vec![&value, &caption];
-        let block = NSStackView::stackViewWithViews(&NSArray::from_slice(&texts), mtm);
-        block.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-        block.setAlignment(NSLayoutAttribute::CenterX);
-        block.setSpacing(0.0);
-        (block, value)
-    }
-
-    /// The app icon at menu bar size. This is the cut-out squirrel without
-    /// the app tile so it sits directly on the menu bar like other items.
-    fn app_icon_view(mtm: MainThreadMarker) -> Retained<NSImageView> {
+    fn load_app_icon() -> Retained<NSImage> {
         let data = NSData::with_bytes(include_bytes!("../assets/MenuBarIcon.png"));
         let image = NSImage::initWithData(NSImage::alloc(), &data).expect("app icon");
         image.setSize(NSSize::new(ICON_SIZE, ICON_SIZE));
-        NSImageView::imageViewWithImage(&image, mtm)
+        image
+    }
+
+    fn text_attributes(
+        font: &NSFont,
+        color: &NSColor,
+    ) -> Retained<NSDictionary<NSAttributedStringKey, AnyObject>> {
+        let keys: [&NSAttributedStringKey; 2] =
+            unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let objects: [&AnyObject; 2] = [font.as_ref(), color.as_ref()];
+        NSDictionary::from_slices(&keys, &objects)
+    }
+
+    struct MeasuredBlock {
+        value: Retained<NSString>,
+        caption: Retained<NSString>,
+        value_size: NSSize,
+        caption_size: NSSize,
+        width: f64,
+    }
+
+    impl MeasuredBlock {
+        fn new(
+            value: &str,
+            caption: &str,
+            value_attrs: &NSDictionary<NSAttributedStringKey, AnyObject>,
+            caption_attrs: &NSDictionary<NSAttributedStringKey, AnyObject>,
+        ) -> Self {
+            let value = NSString::from_str(value);
+            let caption = NSString::from_str(caption);
+            let value_size = unsafe { value.sizeWithAttributes(Some(value_attrs)) };
+            let caption_size = unsafe { caption.sizeWithAttributes(Some(caption_attrs)) };
+            let width = value_size.width.max(caption_size.width).ceil();
+            Self {
+                value,
+                caption,
+                value_size,
+                caption_size,
+                width,
+            }
+        }
+    }
+
+    /// Renders the status item as a dynamic `NSImage` instead of adding custom
+    /// `NSStackView`/`NSTextField` subviews to `NSStatusBarButton`.
+    ///
+    /// On multi-display macOS setups, AppKit's `NSStatusItem` replicant system
+    /// snapshots custom subviews by toggling `setAppearance:` during layout,
+    /// which invalidates Auto Layout constraints and triggers an infinite
+    /// `_updateReplicants` redraw loop (~95% main-thread CPU). Drawing into a
+    /// block-backed `NSImage` avoids custom subviews completely while still
+    /// resolving `labelColor` dynamically for light and dark menu bars on
+    /// every display.
+    fn render_status_image(
+        icon: &Retained<NSImage>,
+        status: &StatusLine,
+        height: f64,
+    ) -> (Retained<NSImage>, f64) {
+        let value_font = NSFont::monospacedDigitSystemFontOfSize_weight(12.0, WEIGHT_BOLD);
+        let caption_font = NSFont::monospacedDigitSystemFontOfSize_weight(8.5, WEIGHT_MEDIUM);
+        let measure_label_color = NSColor::labelColor();
+        let measure_caption_color = measure_label_color.colorWithAlphaComponent(CAPTION_ALPHA);
+        let measure_value_attrs = text_attributes(&value_font, &measure_label_color);
+        let measure_caption_attrs = text_attributes(&caption_font, &measure_caption_color);
+
+        let mut blocks = Vec::new();
+        if !status.tokens.is_empty() {
+            blocks.push(MeasuredBlock::new(
+                &status.tokens,
+                &t!("menu_bar.tokens"),
+                &measure_value_attrs,
+                &measure_caption_attrs,
+            ));
+        }
+        if let Some(cost) = status.cost.as_deref().filter(|cost| !cost.is_empty()) {
+            blocks.push(MeasuredBlock::new(
+                cost,
+                &t!("menu_bar.cost"),
+                &measure_value_attrs,
+                &measure_caption_attrs,
+            ));
+        }
+
+        let mut width = PADDING_X + ICON_SIZE + PADDING_X;
+        for block in &blocks {
+            width += ITEM_SPACING + block.width;
+        }
+        let width = width.ceil();
+        let size = NSSize::new(width, height);
+        let icon = icon.clone();
+
+        let handler = RcBlock::new(move |dst_rect: NSRect| -> Bool {
+            let origin_x = dst_rect.origin.x;
+            let origin_y = dst_rect.origin.y;
+            let icon_y = origin_y + ((height - ICON_SIZE) / 2.0).round();
+            icon.drawInRect(NSRect::new(
+                NSPoint::new(origin_x + PADDING_X, icon_y),
+                NSSize::new(ICON_SIZE, ICON_SIZE),
+            ));
+
+            if !blocks.is_empty() {
+                let label_color = NSColor::labelColor();
+                let caption_color = label_color.colorWithAlphaComponent(CAPTION_ALPHA);
+                let value_attrs = text_attributes(&value_font, &label_color);
+                let caption_attrs = text_attributes(&caption_font, &caption_color);
+                let mut x = origin_x + PADDING_X + ICON_SIZE;
+                for block in &blocks {
+                    x += ITEM_SPACING;
+                    let block_height =
+                        block.value_size.height + block.caption_size.height - LINE_OVERLAP;
+                    let top_y = origin_y + ((height - block_height) / 2.0).floor();
+                    let value_x = x + ((block.width - block.value_size.width) / 2.0).round();
+                    let caption_x = x + ((block.width - block.caption_size.width) / 2.0).round();
+                    let caption_y = top_y + block.value_size.height - LINE_OVERLAP;
+                    unsafe {
+                        block.value.drawAtPoint_withAttributes(
+                            NSPoint::new(value_x, top_y),
+                            Some(&value_attrs),
+                        );
+                        block.caption.drawAtPoint_withAttributes(
+                            NSPoint::new(caption_x, caption_y),
+                            Some(&caption_attrs),
+                        );
+                    }
+                    x += block.width;
+                }
+            }
+            Bool::YES
+        });
+
+        let image = NSImage::imageWithSize_flipped_drawingHandler(size, true, &handler);
+        (image, width)
     }
 
     /// Owns the `NSStatusItem`; dropping it removes the item from the bar.
     pub(crate) struct MenuBar {
         item: Option<Retained<NSStatusItem>>,
         target: Option<Retained<Target>>,
-        container: Option<Retained<StatusContainer>>,
+        icon: Option<Retained<NSImage>>,
         content: StatusLine,
+        locale: String,
     }
 
     impl MenuBar {
@@ -308,8 +339,9 @@ mod platform {
             let mut menu_bar = Self {
                 item: None,
                 target,
-                container: None,
+                icon: None,
                 content: StatusLine::default(),
+                locale: rust_i18n::locale().to_string(),
             };
             menu_bar.set_enabled(enabled);
             menu_bar
@@ -323,72 +355,67 @@ mod platform {
                         return;
                     };
                     let item = NSStatusBar::systemStatusBar()
-                        .statusItemWithLength(NSVariableStatusItemLength);
+                        .statusItemWithLength(objc2_app_kit::NSVariableStatusItemLength);
                     let Some(button) = item.button(mtm) else {
                         tracing::warn!("menu bar: status item has no button");
                         return;
                     };
-                    // The button only supplies the click and highlight;
-                    // everything visible is drawn by our own controls.
-                    button.setImage(None);
                     unsafe {
                         button.setAction(Some(sel!(togglePanel:)));
                     }
                     if let Some(target) = &self.target {
                         unsafe {
-                            button.setTarget(Some(target as &objc2::runtime::AnyObject));
+                            button.setTarget(Some(target as &AnyObject));
                         }
                     }
 
-                    let height = NSStatusBar::systemStatusBar().thickness();
-                    let container = StatusContainer::new(
-                        mtm,
-                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, height)),
-                        StatusFields::new(mtm),
-                    );
-                    let fields = container.fields();
-                    container.addSubview(&fields.stack);
-                    button.addSubview(&container);
+                    if self.icon.is_none() {
+                        self.icon = Some(load_app_icon());
+                    }
                     self.item = Some(item);
-                    self.container = Some(container);
                     self.rebuild();
-                    tracing::debug!(
-                        "menu bar: status item created, width={}",
-                        self.container.as_ref().map_or(0.0, |c| c.fields().width())
-                    );
                 }
             } else if let Some(item) = self.item.take() {
                 NSStatusBar::systemStatusBar().removeStatusItem(&item);
-                self.container = None;
             }
         }
 
-        /// Refreshes the status item when the content changed; cheap when it
-        /// did not.
+        /// Refreshes the status item when the content or locale changed; cheap
+        /// when neither did.
         pub(crate) fn set_content(&mut self, content: StatusLine) {
-            if self.content == content {
+            let locale = rust_i18n::locale().to_string();
+            if self.content == content && self.locale == locale {
                 return;
             }
             self.content = content;
+            self.locale = locale;
+            self.rebuild();
+        }
+
+        /// Re-renders localized captions after an in-app language change.
+        pub(crate) fn refresh_locale(&mut self) {
+            let locale = rust_i18n::locale().to_string();
+            if self.locale == locale {
+                return;
+            }
+            self.locale = locale;
             self.rebuild();
         }
 
         fn rebuild(&self) {
-            let (Some(item), Some(container), Some(_mtm)) =
-                (&self.item, &self.container, MainThreadMarker::new())
+            let (Some(item), Some(icon), Some(mtm)) =
+                (&self.item, &self.icon, MainThreadMarker::new())
             else {
                 return;
             };
-            let fields = container.fields();
-            fields.update(&self.content);
-            // The item is exactly as wide as its content, and both the
-            // container and the stack are sized to match (no autoresizing:
-            // the status bar button only changes size here).
-            let size = NSSize::new(fields.width(), NSStatusBar::systemStatusBar().thickness());
-            container.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), size));
-            fields.stack.setFrameSize(size);
-            item.setLength(size.width);
-            tracing::trace!("menu bar: status item width={}", size.width);
+            let Some(button) = item.button(mtm) else {
+                return;
+            };
+            let height = NSStatusBar::systemStatusBar().thickness();
+            let (image, width) = render_status_image(icon, &self.content, height);
+            button.setImage(Some(&image));
+            item.setLength(width);
+            tracing::trace!("menu bar: status item width={width}");
         }
 
         /// The panel anchor for the item: the center of its button when the
@@ -403,6 +430,37 @@ mod platform {
             anchor_at(frame.map_or(mouse, |frame| {
                 NSPoint::new(frame.origin.x + frame.size.width / 2.0, frame.origin.y)
             }))
+        }
+    }
+
+    /// Strips `NSWindowStyleMask::Titled` from GPUI's popup `NSPanel` so macOS
+    /// does not draw a system rounded window frame around the transparent
+    /// top arrow strip, while keeping the panel non-activating and shadowed.
+    pub(crate) fn configure_panel_window(window: &mut gpui::Window) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY: `ns_view` is a live `NSView` owned by GPUI's `Window` on the
+        // main thread.
+        unsafe {
+            let ns_view: *mut NSView = appkit.ns_view.as_ptr().cast();
+            let Some(ns_window) = (&*ns_view).window() else {
+                return;
+            };
+            let frame = ns_window.frame();
+            ns_window.setStyleMask(
+                NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+            );
+            ns_window.setOpaque(false);
+            ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
+            ns_window.setHasShadow(true);
+            ns_window.setFrame_display(frame, true);
+            ns_window.makeKeyAndOrderFront(None);
         }
     }
 
@@ -438,22 +496,6 @@ mod platform {
         }
         None
     }
-
-    fn label(
-        text: &str,
-        size: f64,
-        weight: f64,
-        color: &NSColor,
-        mtm: MainThreadMarker,
-    ) -> Retained<NSTextField> {
-        let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-        // Monospaced digits keep the item from jittering as counts change.
-        label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
-            size, weight,
-        )));
-        label.setTextColor(Some(color));
-        label
-    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -469,10 +511,14 @@ mod platform {
         pub(crate) fn set_enabled(&mut self, _enabled: bool) {}
 
         pub(crate) fn set_content(&mut self, _content: super::StatusLine) {}
+
+        pub(crate) fn refresh_locale(&mut self) {}
     }
+
+    pub(crate) fn configure_panel_window(_window: &mut gpui::Window) {}
 }
 
-pub(crate) use platform::MenuBar;
+pub(crate) use platform::{MenuBar, configure_panel_window};
 
 #[cfg(test)]
 mod tests {

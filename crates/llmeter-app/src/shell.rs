@@ -25,7 +25,7 @@ use crate::{
     menu_bar::{MenuBar, MenuCommand, PanelAnchor, StatusLine},
     panel::{MenuBarPanel, PANEL_HEIGHT, PANEL_WIDTH, PanelData},
     single_instance::Instance,
-    state::local_midnight,
+    state::{DashboardCache, local_midnight},
     views::dashboard::DashboardPage,
 };
 
@@ -103,6 +103,9 @@ pub struct AppShell {
     menu_bar_enabled: bool,
     content: StatusLine,
     panel: Option<WindowHandle<MenuBarPanel>>,
+    panel_cache: Option<PanelData>,
+    panel_load_seq: u64,
+    pub(crate) dashboard_cache: DashboardCache,
     // Dropping the lock releases the data directory for the next process.
     _instance: Option<Instance>,
     _window_closed: Subscription,
@@ -125,13 +128,15 @@ impl AppShell {
         let menu_bar = MenuBar::new(cx, menu_bar_enabled);
 
         let _window_closed = cx.on_window_closed(|cx, _window| {
-            let Some(shell) = cx
-                .try_global::<AppShellGlobal>()
-                .map(|shell| shell.0.clone())
-            else {
-                return;
-            };
-            shell.update(cx, |shell, cx| shell.window_closed(cx));
+            // The shell may itself be closing the panel.
+            cx.defer(|cx| {
+                if let Some(shell) = cx
+                    .try_global::<AppShellGlobal>()
+                    .map(|shell| shell.0.clone())
+                {
+                    shell.update(cx, |shell, cx| shell.window_closed(cx));
+                }
+            });
         });
         // Activating a limit alert notification opens the Limits page.
         cx.on_system_notification_response(|response, cx| {
@@ -159,6 +164,9 @@ impl AppShell {
                 menu_bar_enabled,
                 content: StatusLine::default(),
                 panel: None,
+                panel_cache: None,
+                panel_load_seq: 0,
+                dashboard_cache: DashboardCache::default(),
                 _instance: instance,
                 _window_closed,
                 _resident_task,
@@ -206,54 +214,57 @@ impl AppShell {
     /// Shows the existing window (navigating it to `page`) or builds a fresh
     /// one; the view is window-bound so it cannot be reused across windows.
     pub(crate) fn open_window(&mut self, page: Option<DashboardPage>, cx: &mut Context<Self>) {
-        for handle in cx.windows() {
-            let view = handle
-                .update(cx, |_, window, _| window.root::<LLMeterView>())
-                .ok()
-                .flatten()
-                .flatten();
-            if let Some(view) = view {
+        let collector = self.collector.clone();
+        let limits = self.limits.clone();
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                let found = handle
+                    .update(cx, |_, window, cx| {
+                        let Some(view) = dashboard_view(window, cx) else {
+                            return false;
+                        };
+                        if let Some(page) = page {
+                            view.update(cx, |view, cx| view.navigate(page, cx));
+                        }
+                        window.activate_window();
+                        true
+                    })
+                    .unwrap_or(false);
+                if found {
+                    cx.activate(true);
+                    return;
+                }
+            }
+            let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+            match cx.open_window(window_options(bounds), |window, cx| {
+                window.set_window_title("LLMeter");
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+                let view = cx.new(|cx| LLMeterView::new(collector, limits, window, cx));
                 if let Some(page) = page {
                     view.update(cx, |view, cx| view.navigate(page, cx));
                 }
-                cx.activate(true);
-                return;
+                cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
+            }) {
+                Ok(handle) => {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    cx.activate(true);
+                }
+                Err(error) => tracing::warn!(%error, "could not open dashboard window"),
             }
-        }
-        let collector = self.collector.clone();
-        let limits = self.limits.clone();
-        cx.spawn(async move |this, cx| {
-            let bounds = cx.update(|cx| Bounds::centered(None, size(px(1180.0), px(760.0)), cx));
-            let view = cx
-                .update(|cx| {
-                    let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<LLMeterView>>>> =
-                        Default::default();
-                    let created = slot.clone();
-                    cx.open_window(window_options(bounds), |window, cx| {
-                        window.set_window_title("LLMeter");
-                        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                        let view = cx.new(|cx| {
-                            LLMeterView::new(collector.clone(), limits.clone(), window, cx)
-                        });
-                        *created.borrow_mut() = Some(view.clone());
-                        cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
-                    })?;
-                    Ok::<_, anyhow::Error>(slot.borrow_mut().take())
-                })?
-                .ok_or_else(|| anyhow::anyhow!("window closed before its view was built"))?;
-            if let Some(page) = page {
-                view.update(cx, |view, cx| view.navigate(page, cx));
-            }
-            let _ = this.update(cx, |_, cx| cx.activate(true));
-            anyhow::Ok(())
-        })
-        .detach();
+        });
     }
 
     pub(crate) fn set_menu_bar_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.menu_bar_enabled = enabled;
         self.menu_bar.set_enabled(enabled);
         cx.notify();
+    }
+
+    /// Re-renders the status item after a display setting (locale or currency)
+    /// changes so captions and formatted cost update immediately.
+    pub(crate) fn refresh_status_bar(&mut self, cx: &mut Context<Self>) {
+        self.menu_bar.refresh_locale();
+        self.refresh_today(cx);
     }
 
     /// Shows the panel under the status item, or closes it when it is open.
@@ -307,6 +318,10 @@ impl AppShell {
             window_background: WindowBackgroundAppearance::Transparent,
             is_movable: false,
             window_min_size: None,
+            // PopUp uses a non-activating NSPanel; don't let GPUI's default
+            // 30fps inactive-window throttle cap scrolling when opened over
+            // another application.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let limits = self.limits.clone();
@@ -316,8 +331,20 @@ impl AppShell {
         let rates = llmeter_collector::fx::load_cached_exchange_rates(
             llmeter_collector::hooks::data_dir().join("cache"),
         );
+        let cached = self.cached_panel_data();
         let handle = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| MenuBarPanel::new(limits.clone(), arrow_x, currency, rates, window, cx))
+            crate::menu_bar::configure_panel_window(window);
+            cx.new(|cx| {
+                MenuBarPanel::new(
+                    limits.clone(),
+                    cached.clone(),
+                    arrow_x,
+                    currency,
+                    rates,
+                    window,
+                    cx,
+                )
+            })
         });
         match handle {
             Ok(handle) => {
@@ -328,21 +355,44 @@ impl AppShell {
         }
     }
 
-    /// Loads the panel's usage data off the main thread and hands it to the
-    /// open panel; a panel opened later loads its own.
+    fn cached_panel_data(&self) -> Option<PanelData> {
+        let today = Local::now().date_naive();
+        self.panel_cache
+            .as_ref()
+            .filter(|data| data.is_same_local_day(today))
+            .cloned()
+    }
+
+    /// Loads the panel's usage data off the main thread, updates the shell-wide
+    /// cache so future openings render immediately without a loading flash, and
+    /// pushes fresh data into the open panel when one is visible.
     fn load_panel_data(&mut self, cx: &mut Context<Self>) {
-        let Some(handle) = self.panel else {
-            return;
-        };
+        self.panel_load_seq = self.panel_load_seq.wrapping_add(1);
+        let seq = self.panel_load_seq;
         let repository = UsageRepository::new(self.collector.engine().database().clone());
         let query = cx.background_spawn(async move { PanelData::load(&repository) });
-        cx.spawn(async move |_, cx| match query.await {
+        cx.spawn(async move |this, cx| match query.await {
             Ok(data) => {
-                let _ = handle.update(cx, |panel, _, cx| panel.apply_data(data, cx));
+                let _ = this.update(cx, |shell, cx| {
+                    if seq != shell.panel_load_seq {
+                        return;
+                    }
+                    shell.panel_cache = Some(data.clone());
+                    if let Some(handle) = shell.panel {
+                        let _ = handle.update(cx, |panel, _, cx| panel.apply_data(data, cx));
+                    }
+                });
             }
             Err(error) => {
                 tracing::warn!("menu bar: panel data failed: {error}");
-                let _ = handle.update(cx, |panel, _, cx| panel.set_loading(false, cx));
+                let _ = this.update(cx, |shell, cx| {
+                    if seq != shell.panel_load_seq {
+                        return;
+                    }
+                    if let Some(handle) = shell.panel {
+                        let _ = handle.update(cx, |panel, _, cx| panel.set_loading(false, cx));
+                    }
+                });
             }
         })
         .detach();
@@ -351,14 +401,18 @@ impl AppShell {
     /// macOS keeps the app alive after the last window closes; the Dock icon
     /// (`reopen`) or the status item brings the window back.
     fn window_closed(&mut self, cx: &mut Context<Self>) {
+        if self
+            .panel
+            .is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_err())
+        {
+            self.panel = None;
+        }
         // Another window may still be showing the Limits page (the panel
         // closing must not stop that page from refreshing).
         let limits_visible = cx.windows().into_iter().any(|handle| {
             handle
                 .update(cx, |_, window, cx| {
-                    window
-                        .root::<LLMeterView>()
-                        .flatten()
+                    dashboard_view(window, cx)
                         .is_some_and(|view| view.read(cx).active_page == DashboardPage::Limits)
                 })
                 .unwrap_or(false)
@@ -385,11 +439,22 @@ impl AppShell {
                 );
                 crate::currency::format_amount(usd, currency, &rates)
             });
-            StatusLine::new(today.total_tokens, cost)
+            (
+                today.total_tokens,
+                StatusLine::new(today.total_tokens, cost),
+            )
         });
         cx.spawn(async move |this, cx| {
-            let status = query.await;
-            let _ = this.update(cx, |shell, _| shell.set_status(status));
+            let (today_tokens, status) = query.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.set_status(status);
+                let cache_stale = shell
+                    .cached_panel_data()
+                    .is_none_or(|data| data.today.total_tokens != today_tokens);
+                if cache_stale {
+                    shell.load_panel_data(cx);
+                }
+            });
         })
         .detach();
     }
@@ -421,12 +486,24 @@ impl AppShell {
     }
 }
 
+fn dashboard_view(window: &Window, cx: &App) -> Option<Entity<LLMeterView>> {
+    window
+        .root::<Root>()??
+        .read(cx)
+        .view()
+        .clone()
+        .downcast()
+        .ok()
+}
+
 fn window_options(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitleBar::title_bar_options()),
         window_background: WindowBackgroundAppearance::Opaque,
         window_min_size: Some(size(px(980.0), px(640.0))),
+        // Reveal the window after GPUI has built the first populated frame.
+        show: false,
         ..Default::default()
     }
 }
@@ -473,6 +550,87 @@ mod tests {
     }
 
     #[gpui::test]
+    fn reopen_reuses_the_window_or_seeds_it_from_the_same_day_cache(cx: &mut TestAppContext) {
+        let collector = Collector::new(Database::open_in_memory().unwrap());
+        cx.update(gpui_component::init);
+        cx.update(|cx| AppShell::init(cx, collector, None));
+        cx.update(|cx| {
+            AppShell::reopen(cx);
+            AppShell::reopen(cx);
+        });
+        let first = cx.update(|cx| {
+            assert_eq!(cx.windows().len(), 1);
+            cx.windows()[0]
+        });
+        let cache = cx.update(|cx| {
+            let cache = cx
+                .global::<AppShellGlobal>()
+                .0
+                .read(cx)
+                .dashboard_cache
+                .clone();
+            first
+                .update(cx, |_, window, cx| {
+                    dashboard_view(window, cx).unwrap().update(cx, |view, cx| {
+                        view.reload_snapshot(None);
+                        cache
+                            .borrow_mut()
+                            .as_mut()
+                            .unwrap()
+                            .overview_range
+                            .overview
+                            .total_tokens = 123;
+                        view.set_overview_period(crate::app::OverviewPeriod::Week, cx);
+                        view.reload_snapshot(None);
+                    });
+                    window.remove_window();
+                })
+                .unwrap();
+            cache
+        });
+        cx.update(AppShell::reopen);
+        let second = cx.update(|cx| {
+            assert_eq!(cx.windows().len(), 1);
+            let window = cx.windows()[0];
+            window
+                .update(cx, |_, window, cx| {
+                    let view = dashboard_view(window, cx).unwrap();
+                    view.update(cx, |view, _| {
+                        assert!(view.snapshot.today_start.is_some());
+                        assert_eq!(view.snapshot.overview_range.overview.total_tokens, 123);
+                        view.reload_snapshot(None);
+                        assert_eq!(view.snapshot.overview_range.overview.total_tokens, 0);
+                    });
+                })
+                .unwrap();
+            window
+        });
+        cx.update(|cx| {
+            let mut cache = cache.borrow_mut();
+            let snapshot = cache.as_mut().unwrap();
+            snapshot.today_start = Some(local_midnight(
+                Local::now().date_naive().pred_opt().unwrap(),
+            ));
+            snapshot.overview_range.overview.total_tokens = 456;
+            second
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        });
+        cx.update(AppShell::reopen);
+        cx.update(|cx| {
+            cx.windows()[0]
+                .update(cx, |_, window, cx| {
+                    let view = dashboard_view(window, cx).unwrap();
+                    assert_eq!(
+                        view.read(cx).snapshot.overview_range.overview.total_tokens,
+                        0
+                    );
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui::test]
     fn request_from_a_second_launch_opens_the_window(cx: &mut TestAppContext) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let data_dir = std::env::temp_dir().join(format!(
@@ -498,6 +656,63 @@ mod tests {
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
 
         std::fs::remove_dir_all(&data_dir).ok();
+    }
+
+    #[gpui::test]
+    fn reopening_panel_seeds_from_same_day_cache_without_loading_flash(cx: &mut TestAppContext) {
+        let collector = Collector::new(Database::open_in_memory().unwrap());
+        cx.update(gpui_component::init);
+        cx.update(|cx| AppShell::init(cx, collector, None));
+        let shell = cx.update(|cx| cx.global::<AppShellGlobal>().0.clone());
+
+        // Seed a same-day cache entry, as happens after startup or a prior open.
+        let mut cached = PanelData::default();
+        cached.today.total_tokens = 42_000;
+        cached.loaded_at = Utc::now();
+        shell.update(cx, |shell, _| shell.panel_cache = Some(cached));
+
+        // Opening the panel immediately renders cached data with no loading state.
+        shell.update(cx, |shell, cx| shell.toggle_panel(cx));
+        let handle = shell.read_with(cx, |shell, _| shell.panel.expect("open panel"));
+        cx.update(|cx| {
+            handle
+                .update(cx, |panel, _, _| {
+                    assert!(!panel.is_loading());
+                    assert_eq!(panel.data().unwrap().today.total_tokens, 42_000);
+                })
+                .unwrap();
+        });
+
+        // After the background refresh finishes, the panel stays non-loading and
+        // reflects live DB data; closing and reopening reuses the updated cache.
+        cx.run_until_parked();
+        cx.update(|cx| {
+            handle
+                .update(cx, |panel, _, _| {
+                    assert!(!panel.is_loading());
+                    assert_eq!(panel.data().unwrap().today.total_tokens, 0);
+                })
+                .unwrap();
+        });
+        shell.update(cx, |shell, cx| shell.toggle_panel(cx));
+        assert!(shell.read_with(cx, |shell, _| shell.panel.is_none()));
+
+        // A stale cache from yesterday must not be reused as today's totals.
+        let mut yesterday = PanelData::default();
+        yesterday.today.total_tokens = 99_000;
+        yesterday.loaded_at = Utc::now() - chrono::Duration::days(1);
+        shell.update(cx, |shell, _| shell.panel_cache = Some(yesterday));
+
+        shell.update(cx, |shell, cx| shell.toggle_panel(cx));
+        let reopened = shell.read_with(cx, |shell, _| shell.panel.expect("reopened panel"));
+        cx.update(|cx| {
+            reopened
+                .update(cx, |panel, _, _| {
+                    assert!(panel.is_loading());
+                    assert!(panel.data().is_none());
+                })
+                .unwrap();
+        });
     }
 
     use gpui::TestAppContext;

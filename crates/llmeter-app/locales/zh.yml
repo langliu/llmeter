@@ -12,6 +12,8 @@ header:
   today: "今天"
 overview:
   subtitle: "编程代理用量与活动一览"
+  load_failed: "无法读取本地用量数据。"
+  retry: "重试"
   estimated_cost: "预估费用"
   today: "今天"
   days_7: "7 天"
@@ -80,7 +82,7 @@ providers:
   detection_unavailable: "提供商检测不可用"
 limits:
   title: "限额"
-  subtitle: "查看 Claude Code、Codex、Cursor、Qoder、Grok 与 TRAE 的账户限额。"
+  subtitle: "查看本地已登录编程代理的实时账户限额与重置周期。"
   refresh: "刷新"
   refreshing: "刷新中"
   checking: "查询中"
@@ -99,6 +101,7 @@ limits:
   cached_warning: "实时查询失败，当前显示上次成功结果。"
   updated: "更新于 %{time}"
   resets_in: "%{time} 后重置"
+  remaining: "剩余 %{percent}"
   reset_title: "重置卡"
   reset_card: "重置"
   privacy_note: "凭据仅从本机应用或 CLI 登录状态读取，并直接用于供应商接口；LLMeter 不会保存访问令牌。"

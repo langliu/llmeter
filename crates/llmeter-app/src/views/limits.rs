@@ -3,7 +3,7 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, div, prelude::*, px,
     relative,
 };
-use gpui_component::{Disableable, IconName, button::Button, h_flex, v_flex};
+use gpui_component::{Disableable, Icon, IconName, button::Button, h_flex, v_flex};
 use llmeter_core::{LimitWindow, Provider, ProviderLimits, ResetCredit};
 use rust_i18n::t;
 
@@ -45,6 +45,7 @@ fn needs_zcode_connection(limits: &ProviderLimits) -> bool {
 
 pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl IntoElement {
     let p = Palette::from_app(cx);
+    let now = Utc::now();
     let visible = visible_limit_providers(&view.limits).collect::<Vec<_>>();
     let all_hidden = visible.is_empty();
     let cards = visible
@@ -55,6 +56,7 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
                 view.limits.provider(provider),
                 view.limits_refreshing,
                 p,
+                now,
                 cx,
             )
         })
@@ -69,7 +71,7 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
         .w_full()
         .px_6()
         .pb_6()
-        .gap_6()
+        .gap_5()
         .child(
             h_flex()
                 .w_full()
@@ -80,7 +82,7 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
                     window_grip("page-heading")
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_1()
                         .child(
                             div()
                                 .text_xl()
@@ -98,7 +100,8 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
                 .child(
                     Button::new("refresh-limits")
                         .outline()
-                        .icon(IconName::Redo)
+                        .icon(IconName::RefreshCw)
+                        .loading(view.limits_refreshing)
                         .label(refresh_label)
                         .disabled(view.limits_refreshing)
                         .on_click(cx.listener(|view, _, _, cx| view.refresh_limits(cx))),
@@ -112,26 +115,68 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
                 // While a refresh is running a blank list means "waiting",
                 // not "nothing found"; hold the hint until the check settles.
                 .when(all_hidden && !view.limits_refreshing, |this| {
-                    this.child(
-                        div()
-                            .debug_selector(|| "limit-cards-empty".to_string())
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(p.border)
-                            .bg(p.surface)
-                            .p_4()
-                            .text_sm()
-                            .text_color(p.muted_foreground)
-                            .child(t!("limits.none_connected")),
-                    )
+                    this.child(empty_limits_card(p, cx))
                 }),
         )
         .child(
-            div()
+            h_flex()
+                .items_center()
+                .gap_2()
                 .pt_1()
-                .text_xs()
+                .child(
+                    Icon::new(IconName::Info)
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(p.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(t!("limits.privacy_note")),
+                ),
+        )
+}
+
+fn empty_limits_card(p: Palette, cx: &mut Context<LLMeterView>) -> impl IntoElement {
+    v_flex()
+        .debug_selector(|| "limit-cards-empty".to_string())
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .rounded_xl()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
+        .px_6()
+        .py_10()
+        .child(
+            div()
+                .size(px(40.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(p.muted)
+                .child(
+                    Icon::new(IconName::ChartPie)
+                        .size(px(18.0))
+                        .text_color(p.muted_foreground),
+                ),
+        )
+        .child(
+            div()
+                .text_sm()
                 .text_color(p.muted_foreground)
-                .child(t!("limits.privacy_note")),
+                .child(t!("limits.none_connected")),
+        )
+        .child(
+            Button::new("refresh-limits-empty")
+                .outline()
+                .icon(IconName::RefreshCw)
+                .label(t!("limits.refresh").to_string())
+                .on_click(cx.listener(|view, _, _, cx| view.refresh_limits(cx))),
         )
 }
 
@@ -140,35 +185,51 @@ fn provider_card(
     limits: Option<&ProviderLimits>,
     refreshing: bool,
     p: Palette,
+    now: DateTime<Utc>,
     cx: &mut Context<LLMeterView>,
 ) -> AnyElement {
     let has_windows = limits.is_some_and(|item| !item.windows.is_empty());
-    let mut rows = v_flex()
+    let mut body = v_flex()
+        .w_full()
         .gap_4()
-        .when(has_windows, |this| this.pt_5())
+        .when(has_windows, |this| this.pt_4())
         .when(!has_windows, |this| this.pt_3());
+
     if let Some(limits) = limits {
-        for window in &limits.windows {
-            rows = rows.child(window_row(window, p));
+        if !limits.windows.is_empty() {
+            body = body.child(windows_grid(&limits.windows, p, now));
         }
-        let cards = unexpired_reset_cards(limits, Utc::now());
+        let cards = unexpired_reset_cards(limits, now);
         if !cards.is_empty() {
-            rows = rows.child(reset_block(&cards, p, Utc::now()));
+            body = body.child(reset_block(&cards, p, now));
         }
     }
+
     let needs_connection = limits.is_some_and(needs_zcode_connection);
     if needs_connection {
-        rows = rows.child(
-            v_flex()
-                .gap_2()
+        body = body.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .rounded_lg()
+                .border_1()
+                .border_color(p.border.opacity(0.75))
+                .bg(p.background)
+                .px_4()
+                .py_3()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_sm()
                         .text_color(p.muted_foreground)
                         .child(t!("limits.zcode_connect_hint")),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .debug_selector(|| "connect-zcode".to_string())
                         .child(
                             Button::new("connect-zcode")
@@ -180,7 +241,7 @@ fn provider_card(
                 ),
         );
     } else if !has_windows {
-        rows = rows.child(
+        body = body.child(
             div()
                 .text_sm()
                 .text_color(p.muted_foreground)
@@ -194,11 +255,11 @@ fn provider_card(
         .map(str::to_string);
     let (status, status_color, status_background) = status_style(limits, refreshing, p);
     // An authentication check is not a quota update. Keep empty cards compact
-    // and reserve the timestamp footer for cards that actually show limits.
+    // and reserve the timestamp metadata for cards that actually show limits.
     let captured = limits.filter(|_| has_windows).map(|item| {
         t!(
             "limits.updated",
-            time = relative_time(item.captured_at, Utc::now())
+            time = relative_time(item.captured_at, now)
         )
         .to_string()
     });
@@ -207,7 +268,7 @@ fn provider_card(
         .debug_selector(move || format!("limit-card-{}", provider.as_str()))
         .w_full()
         .min_w(px(0.0))
-        .rounded_lg()
+        .rounded_xl()
         .border_1()
         .border_color(p.border)
         .bg(p.surface)
@@ -216,30 +277,38 @@ fn provider_card(
         .child(
             h_flex()
                 .w_full()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .gap_3()
                 .child(
                     h_flex()
                         .min_w(px(0.0))
+                        .items_center()
                         .gap_3()
-                        .child(provider_logo(provider, 30.0))
+                        .child(provider_logo(provider, 32.0))
                         .child(
-                            v_flex()
+                            h_flex()
                                 .min_w(px(0.0))
-                                .gap_1()
+                                .items_center()
+                                .gap_2()
                                 .child(
                                     div()
                                         .truncate()
                                         .text_base()
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.foreground)
                                         .child(provider.display_name()),
                                 )
                                 .when_some(plan, |this, plan| {
                                     this.child(
                                         div()
-                                            .truncate()
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded_md()
+                                            .bg(p.muted)
                                             .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.muted_foreground)
                                             .child(plan),
                                     )
@@ -247,74 +316,122 @@ fn provider_card(
                         ),
                 )
                 .child(
-                    div()
+                    h_flex()
                         .flex_shrink_0()
-                        .rounded_full()
-                        .bg(status_background)
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_color)
-                        .child(status),
+                        .items_center()
+                        .gap(px(10.0))
+                        .when_some(captured, |this, captured| {
+                            this.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("limit-updated-{}", provider.as_str())
+                                    })
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(p.muted_foreground)
+                                    .child(captured),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(6.0))
+                                .rounded_full()
+                                .bg(status_background)
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_color)
+                                        .child(status),
+                                ),
+                        ),
                 ),
         )
-        .child(rows)
-        .when_some(captured, |this, captured| {
-            this.child(
-                div()
-                    .debug_selector(move || format!("limit-updated-{}", provider.as_str()))
-                    .mt_5()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(p.border.opacity(0.7))
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(captured),
-            )
-        })
+        .child(body)
         .when_some(
             limits
                 .filter(|_| !needs_connection)
                 .and_then(|item| item.last_error.clone().or_else(|| item.error.clone())),
             |this, error| {
-                this.child(div().pt_2().text_xs().text_color(p.warning).child(
-                    if limits.is_some_and(|item| item.stale) {
-                        format!("{} {error}", t!("limits.cached_warning"))
-                    } else {
-                        error
-                    },
-                ))
+                let message = if limits.is_some_and(|item| item.stale) {
+                    format!("{} {error}", t!("limits.cached_warning"))
+                } else {
+                    error
+                };
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .mt_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(p.warning.opacity(0.25))
+                        .bg(p.warning.opacity(0.08))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(p.warning),
+                        )
+                        .child(div().text_xs().text_color(p.warning).child(message)),
+                )
             },
         )
         .into_any_element()
 }
 
-fn window_row(window: &LimitWindow, p: Palette) -> AnyElement {
+fn windows_grid(windows: &[LimitWindow], p: Palette, now: DateTime<Utc>) -> AnyElement {
+    let mut rows = v_flex().w_full().gap_3();
+    for pair in windows.chunks(2) {
+        let mut row = h_flex().w_full().items_stretch().gap_3();
+        for window in pair {
+            row = row.child(window_tile(window, p, now));
+        }
+        rows = rows.child(row);
+    }
+    rows.into_any_element()
+}
+
+fn window_tile(window: &LimitWindow, p: Palette, now: DateTime<Utc>) -> AnyElement {
     let ratio = (window.used_percent / 100.0).clamp(0.0, 1.0) as f32;
-    let color = if window.quota_exceeded || window.used_percent >= 90.0 {
+    let is_danger = window.quota_exceeded || window.used_percent >= 90.0;
+    let is_warning = !is_danger && window.used_percent >= 75.0;
+    let bar_color = if is_danger {
         p.danger
-    } else if window.used_percent >= 75.0 {
+    } else if is_warning {
         p.warning
     } else {
         p.link
     };
-    let reset = window.reset_at.map(|reset| {
-        t!(
-            "limits.resets_in",
-            time = relative_duration(reset, Utc::now())
-        )
-        .to_string()
-    });
+    let value_color = if is_danger {
+        p.danger
+    } else if is_warning {
+        p.warning
+    } else {
+        p.foreground
+    };
+    let tile_border = if is_danger {
+        p.danger.opacity(0.35)
+    } else if is_warning {
+        p.warning.opacity(0.35)
+    } else {
+        p.border.opacity(0.7)
+    };
+    let reset = window
+        .reset_at
+        .map(|reset| t!("limits.resets_in", time = relative_duration(reset, now)).to_string());
     let amount = window
         .used_amount
         .zip(window.limit_amount)
         .map(|(used, limit)| format_amounts(used, limit, window.unit.as_deref()));
-    let usage_label = if window.quota_exceeded {
-        t!("limits.quota_exceeded").to_string()
-    } else {
-        format_percent(window.used_percent)
-    };
 
     if !window.usage_known {
         let allowance = window
@@ -322,10 +439,19 @@ fn window_row(window: &LimitWindow, p: Palette) -> AnyElement {
             .map(|limit| format_allowance(limit, window.unit.as_deref()))
             .unwrap_or_else(|| t!("limits.usage_unknown").to_string());
         return v_flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .rounded_lg()
+            .border_1()
+            .border_color(p.border.opacity(0.7))
+            .bg(p.background)
+            .px_4()
+            .py(px(14.0))
             .gap_2()
             .child(
                 h_flex()
                     .w_full()
+                    .items_baseline()
                     .justify_between()
                     .gap_3()
                     .child(
@@ -333,13 +459,14 @@ fn window_row(window: &LimitWindow, p: Palette) -> AnyElement {
                             .min_w(px(0.0))
                             .truncate()
                             .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.foreground)
                             .child(window_label(&window.key)),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_sm()
+                            .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
                             .child(allowance),
@@ -354,11 +481,28 @@ fn window_row(window: &LimitWindow, p: Palette) -> AnyElement {
             .into_any_element();
     }
 
+    let remaining = (!window.quota_exceeded && amount.is_none()).then(|| {
+        let left = (100.0 - window.used_percent).clamp(0.0, 100.0);
+        t!("limits.remaining", percent = format_percent(left)).to_string()
+    });
+
+    let footer_left = amount.clone().or_else(|| reset.clone());
+    let footer_right = if amount.is_some() { reset } else { remaining };
+
     v_flex()
-        .gap_2()
+        .flex_1()
+        .min_w(px(0.0))
+        .rounded_lg()
+        .border_1()
+        .border_color(tile_border)
+        .bg(p.background)
+        .px_4()
+        .py(px(14.0))
+        .gap(px(10.0))
         .child(
             h_flex()
                 .w_full()
+                .items_baseline()
                 .justify_between()
                 .gap_3()
                 .child(
@@ -366,37 +510,68 @@ fn window_row(window: &LimitWindow, p: Palette) -> AnyElement {
                         .min_w(px(0.0))
                         .truncate()
                         .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(p.foreground)
                         .child(window_label(&window.key)),
                 )
-                .child(
+                .child(if window.quota_exceeded {
                     div()
                         .flex_shrink_0()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color)
-                        .child(usage_label),
-                ),
+                        .text_color(p.danger)
+                        .child(t!("limits.quota_exceeded"))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(20.0))
+                        .line_height(px(24.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(value_color)
+                        .child(format_percent(window.used_percent))
+                        .into_any_element()
+                }),
         )
         .child(
             div()
-                .h(px(6.0))
+                .h(px(7.0))
                 .w_full()
                 .overflow_hidden()
                 .rounded_full()
                 .bg(p.muted)
-                .child(div().h_full().w(relative(ratio)).rounded_full().bg(color)),
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio))
+                        .rounded_full()
+                        .bg(bar_color),
+                ),
         )
-        .when(amount.is_some() || reset.is_some(), |this| {
+        .when(footer_left.is_some() || footer_right.is_some(), |this| {
+            let amount_emphasized = amount.is_some();
             this.child(
                 h_flex()
                     .w_full()
+                    .items_center()
                     .justify_between()
                     .gap_2()
                     .text_xs()
                     .text_color(p.muted_foreground)
-                    .when_some(amount, |this, amount| this.child(amount))
-                    .when_some(reset, |this, reset| this.child(reset)),
+                    .when_some(footer_left, |this, text| {
+                        this.child(
+                            div()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .when(amount_emphasized, |d| {
+                                    d.text_color(p.foreground.opacity(0.78))
+                                })
+                                .child(text),
+                        )
+                    })
+                    .when_some(footer_right, |this, text| {
+                        this.child(div().flex_shrink_0().whitespace_nowrap().child(text))
+                    }),
             )
         })
         .into_any_element()
@@ -416,29 +591,58 @@ fn unexpired_reset_cards(limits: &ProviderLimits, now: DateTime<Utc>) -> Vec<Res
     cards
 }
 
-/// Reset cards for one provider, embedded in its card below the usage rows:
-/// a muted subheading plus numbered rows with a remaining-validity bar and
-/// the absolute expiry time, mirroring the provider's own usage page.
+/// Reset cards for one provider, embedded in its card below the usage tiles:
+/// a muted subheading with a count pill plus a 2-column grid of compact cards
+/// showing remaining validity and absolute expiry time.
 fn reset_block(cards: &[ResetCredit], p: Palette, now: DateTime<Utc>) -> AnyElement {
-    let mut list = v_flex().gap_2();
-    for (index, card) in cards.iter().enumerate() {
-        list = list.child(reset_row(index, card, p, now));
+    let mut grid = v_flex().w_full().gap(px(8.0));
+    for (pair_index, pair) in cards.chunks(2).enumerate() {
+        let mut row = h_flex().w_full().gap(px(10.0));
+        for (offset, card) in pair.iter().enumerate() {
+            row = row.child(reset_card_tile(pair_index * 2 + offset, card, p, now));
+        }
+        if pair.len() == 1 && cards.len() > 1 {
+            row = row.child(div().flex_1().min_w(px(0.0)));
+        }
+        grid = grid.child(row);
     }
+
     v_flex()
         .debug_selector(|| "limits-reset-block".to_string())
-        .gap_2()
+        .w_full()
+        .pt_4()
+        .border_t_1()
+        .border_color(p.border.opacity(0.6))
+        .gap(px(10.0))
         .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.muted_foreground)
-                .child(t!("limits.reset_title")),
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .child(t!("limits.reset_title")),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(p.muted)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .child(cards.len().to_string()),
+                ),
         )
-        .child(list)
+        .child(grid)
         .into_any_element()
 }
 
-fn reset_row(index: usize, card: &ResetCredit, p: Palette, now: DateTime<Utc>) -> AnyElement {
+fn reset_card_tile(index: usize, card: &ResetCredit, p: Palette, now: DateTime<Utc>) -> AnyElement {
     let label = format!("{} {}", t!("limits.reset_card"), index + 1);
     let expires = card
         .expires_at
@@ -449,25 +653,50 @@ fn reset_row(index: usize, card: &ResetCredit, p: Palette, now: DateTime<Utc>) -
     // same fill the provider's usage page draws; cards without a known
     // grant time (ZCode) render a full bar.
     let ratio = card.remaining_ratio(now).unwrap_or(1.0) as f32;
+    let bar_color = if ratio < 0.15 {
+        p.warning.opacity(0.85)
+    } else {
+        p.muted_foreground.opacity(0.6)
+    };
 
-    h_flex()
-        .w_full()
-        .items_center()
-        .gap_3()
+    v_flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .rounded_lg()
+        .border_1()
+        .border_color(p.border.opacity(0.6))
+        .bg(p.background)
+        .px_3()
+        .py(px(9.0))
+        .gap(px(7.0))
         .child(
-            div()
-                .w(px(56.0))
-                .flex_shrink_0()
-                .truncate()
-                .text_sm()
-                .text_color(p.muted_foreground)
-                .child(label),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.foreground.opacity(0.85))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(expires),
+                ),
         )
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.0))
-                .h(px(6.0))
+                .w_full()
+                .h(px(5.0))
                 .overflow_hidden()
                 .rounded_full()
                 .bg(p.muted)
@@ -476,15 +705,8 @@ fn reset_row(index: usize, card: &ResetCredit, p: Palette, now: DateTime<Utc>) -
                         .h_full()
                         .w(relative(ratio))
                         .rounded_full()
-                        .bg(p.muted_foreground.opacity(0.55)),
+                        .bg(bar_color),
                 ),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(expires),
         )
         .into_any_element()
 }
@@ -527,7 +749,7 @@ fn status_style(
         Some(_) => (
             t!("limits.live").to_string(),
             p.success,
-            p.success.opacity(0.1),
+            p.success.opacity(0.12),
         ),
     }
 }
