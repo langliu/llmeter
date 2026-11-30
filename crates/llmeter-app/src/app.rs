@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Days, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, ParentElement, Render, Size, Styled,
-    Subscription, Window, div, point, px, size,
+    App, AppContext, ClipboardItem, Context, Entity, ParentElement, Render, ScrollHandle, Size,
+    Styled, Subscription, Window, div, point, px, size,
 };
 use gpui_component::{
     VirtualListScrollHandle, WindowExt,
@@ -240,6 +240,7 @@ pub struct LLMeterView {
     pub(crate) overview_provider: OverviewProviderFilter,
     overview_custom_range: (NaiveDate, NaiveDate),
     pub(crate) overview_cards_width: f32,
+    pub(crate) overview_models_scroll: ScrollHandle,
     snapshot_generation: u64,
     applied_snapshot_generation: u64,
     overview_generation: u64,
@@ -440,6 +441,7 @@ impl LLMeterView {
             overview_provider: OverviewProviderFilter::None,
             overview_custom_range,
             overview_cards_width: 0.0,
+            overview_models_scroll: ScrollHandle::new(),
             snapshot_generation: 0,
             applied_snapshot_generation: 0,
             overview_generation: 0,
@@ -661,6 +663,8 @@ impl LLMeterView {
         cx: &mut Context<Self>,
     ) {
         self.overview_period = period;
+        self.overview_models_scroll
+            .set_offset(point(px(0.0), px(0.0)));
         // Period changes do not advance applied_snapshot_generation. An in-flight
         // full snapshot must still be able to land today/heatmap/session fields.
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
@@ -2600,5 +2604,111 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
+    }
+
+    #[gpui::test]
+    fn overview_model_ranking_renders_all_models_and_scrolls(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        cx.simulate_resize(gpui::size(px(1100.0), px(760.0)));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.active_page = DashboardPage::Overview;
+                let mut models: Vec<ModelUsage> = (0..12)
+                    .map(|index| ModelUsage {
+                        provider: Provider::Pi,
+                        model: format!("model-{index:02}"),
+                        total_tokens: (12 - index as u64) * 10_000,
+                        estimated_cost_usd: Some(1.0),
+                    })
+                    .collect();
+                // Duplicate model name across another provider must merge rather than repeat.
+                models.push(ModelUsage {
+                    provider: Provider::Codex,
+                    model: "model-01".into(),
+                    total_tokens: 50_000,
+                    estimated_cost_usd: Some(2.0),
+                });
+                // Zero-token placeholder entries must be omitted.
+                models.push(ModelUsage {
+                    provider: Provider::OpenCode,
+                    model: "unused-model".into(),
+                    total_tokens: 0,
+                    estimated_cost_usd: None,
+                });
+                view.snapshot.overview_range.models = models;
+                view.snapshot.overview_range.daily = vec![llmeter_storage::DailyUsage {
+                    day: "2026-11-30".into(),
+                    total_tokens: 1_000_000,
+                    estimated_cost_usd: Some(10.0),
+                }];
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+
+        for selector in [
+            "overview-model-row-0",
+            "overview-model-row-1",
+            "overview-model-row-2",
+            "overview-model-row-3",
+            "overview-model-row-4",
+            "overview-model-row-5",
+            "overview-model-row-6",
+            "overview-model-row-7",
+            "overview-model-row-8",
+            "overview-model-row-9",
+            "overview-model-row-10",
+            "overview-model-row-11",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "expected {selector} to be rendered"
+            );
+        }
+        assert!(cx.debug_bounds("overview-model-row-12").is_none());
+
+        let trend_chart = cx.debug_bounds("trend-chart").expect("trend chart");
+        assert!(
+            trend_chart.size.height < px(320.0),
+            "long model list must not stretch trend chart: {trend_chart:?}"
+        );
+
+        let scroll_bounds = cx
+            .debug_bounds("overview-model-ranking-scroll")
+            .expect("model ranking scroll container");
+        let summary_before = cx
+            .debug_bounds("overview-summary")
+            .expect("overview summary")
+            .origin
+            .y;
+        let row0_before = cx
+            .debug_bounds("overview-model-row-0")
+            .expect("first model row")
+            .origin
+            .y;
+
+        scroll(scroll_bounds.center(), point(px(0.0), px(-120.0)), cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let row0_after = cx
+            .debug_bounds("overview-model-row-0")
+            .expect("first model row after scroll")
+            .origin
+            .y;
+        let summary_after = cx
+            .debug_bounds("overview-summary")
+            .expect("overview summary after scroll")
+            .origin
+            .y;
+        assert!(
+            row0_after < row0_before,
+            "model ranking list should scroll internally: before={row0_before:?}, after={row0_after:?}"
+        );
+        assert_eq!(
+            summary_after, summary_before,
+            "scrolling overflowing model list must not also scroll the outer page"
+        );
     }
 }

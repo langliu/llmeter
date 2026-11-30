@@ -11,7 +11,9 @@ use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, TITLE_BAR_HEIGHT,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     date_picker::DatePicker,
-    h_flex, v_flex,
+    h_flex,
+    scroll::Scrollbar,
+    v_flex,
 };
 use llmeter_core::{Provider, ProviderDetection, ProviderStatus};
 use llmeter_storage::{DailyModelUsage, ModelUsage, ProjectUsage, ProviderUsage};
@@ -246,20 +248,20 @@ fn overview_page(
             .into_any_element();
     }
     let range = &snapshot.overview_range;
-    let model_total = snapshot
-        .overview_range
-        .models
+    let all_models = aggregate_model_usage(&range.models);
+    let model_total = all_models
         .iter()
         .map(|model| model.total_tokens)
         .sum::<u64>()
         .max(1);
-    let mut ranking = v_flex().w_full().gap(px(10.0));
-    for (index, model) in range.models.iter().take(5).enumerate() {
+    let mut ranking = v_flex().w_full().gap(px(10.0)).pr_2();
+    for (index, model) in all_models.iter().enumerate() {
         let ratio = (model.total_tokens as f32 / model_total as f32).clamp(0.0, 1.0);
         let percent = ratio as f64 * 100.0;
         let is_top = index == 0;
         ranking = ranking.child(
             v_flex()
+                .debug_selector(move || format!("overview-model-row-{index}"))
                 .w_full()
                 .gap(px(5.0))
                 .child(
@@ -276,7 +278,9 @@ fn overview_page(
                                 .gap_2()
                                 .child(
                                     div()
-                                        .size(px(20.0))
+                                        .min_w(px(20.0))
+                                        .h(px(20.0))
+                                        .px_1()
                                         .flex_shrink_0()
                                         .rounded_full()
                                         .bg(if is_top { p.accent } else { p.muted })
@@ -341,9 +345,6 @@ fn overview_page(
                 ),
         );
     }
-    if range.models.is_empty() {
-        ranking = ranking.child(empty_state(t!("overview.models_pending").to_string(), p));
-    }
 
     let started = snapshot
         .sessions
@@ -394,6 +395,41 @@ fn overview_page(
             t!("overview.active_days", days = active_days).to_string(),
             p,
         ));
+    let ranking_body = if all_models.is_empty() {
+        div()
+            .flex_1()
+            .pt_3()
+            .child(empty_state(t!("overview.models_pending").to_string(), p))
+            .into_any_element()
+    } else {
+        // Keep the model card bottom-aligned with the trend chart via `items_stretch`
+        // without letting a long model list stretch the left column; overflow scrolls
+        // smoothly inside the card.
+        let min_list_height = ((all_models.len().min(5) as f32) * 39.0).max(48.0);
+        let models_scroll = view.overview_models_scroll.clone();
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(min_list_height))
+            .mt_3()
+            .child(
+                div()
+                    .id("overview-model-ranking-scroll")
+                    .debug_selector(|| "overview-model-ranking-scroll".into())
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&view.overview_models_scroll)
+                    .on_scroll(move |_, _, cx| {
+                        if models_scroll.max_offset().y > px(0.0) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(ranking),
+            )
+            .child(Scrollbar::vertical(&view.overview_models_scroll))
+            .into_any_element()
+    };
     let model_ranking = surface_card(p)
         .flex_1()
         .child(
@@ -413,11 +449,10 @@ fn overview_page(
                     div()
                         .text_xs()
                         .text_color(p.muted_foreground)
-                        .child(t!("overview.model_count", count = range.models.len())),
+                        .child(t!("overview.model_count", count = all_models.len())),
                 ),
         )
-        .child(div().pt_3().child(ranking))
-        .child(div().flex_1())
+        .child(ranking_body)
         .child(
             div()
                 .mt_4()
@@ -464,7 +499,6 @@ fn overview_page(
                 .bg(provider_color(provider.provider, p)),
         );
     }
-    let all_models = aggregate_model_usage(&range.models);
     let card_columns = provider_card_columns(view.overview_cards_width);
     let view_entity = cx.entity();
     let mut provider_cards = div()
@@ -969,7 +1003,7 @@ struct DetailModelUsage {
 
 fn aggregate_model_usage(models: &[ModelUsage]) -> Vec<DetailModelUsage> {
     let mut aggregated = HashMap::<String, DetailModelUsage>::new();
-    for model in models {
+    for model in visible_model_usage(models) {
         let entry = aggregated
             .entry(model.model.clone())
             .or_insert_with(|| DetailModelUsage {
@@ -2688,6 +2722,12 @@ mod tests {
                 model: "larger-model".into(),
                 total_tokens: 200,
                 estimated_cost_usd: None,
+            },
+            ModelUsage {
+                provider: Provider::OpenCode,
+                model: "zero-token-model".into(),
+                total_tokens: 0,
+                estimated_cost_usd: Some(0.0),
             },
         ];
 
