@@ -9,8 +9,7 @@ use rusqlite::{Connection, OpenFlags};
 use super::{ParsedUsage, ProviderAdapter, data_status, home_dir, project_name};
 use crate::sqlite::table_has_columns;
 
-// Version 2 scopes event ids to the conversation (see `parse_antigravity_sqlite`).
-const ANTIGRAVITY_PARSER_VERSION: u32 = 2;
+const ANTIGRAVITY_PARSER_VERSION: u32 = 3;
 
 pub struct AntigravityAdapter {
     roots: Vec<PathBuf>,
@@ -272,41 +271,15 @@ pub(crate) fn parse_antigravity_sqlite(path: &Path) -> Result<Vec<ParsedUsage>> 
 
         let f4_fields = parse_proto_fields(f4_bytes);
 
-        let input_tokens = f4_fields
-            .get(&2)
-            .and_then(|vals| vals.first())
-            .map(|v| match v {
-                ProtoValue::Varint(val) => *val,
-                _ => 0,
-            })
-            .unwrap_or(0);
-
-        let output_tokens = f4_fields
-            .get(&3)
-            .and_then(|vals| vals.first())
-            .map(|v| match v {
-                ProtoValue::Varint(val) => *val,
-                _ => 0,
-            })
-            .unwrap_or(0);
-
-        let cached_input_tokens = f4_fields
-            .get(&5)
-            .and_then(|vals| vals.first())
-            .map(|v| match v {
-                ProtoValue::Varint(val) => *val,
-                _ => 0,
-            })
-            .unwrap_or(0);
-
-        let reasoning_tokens = f4_fields
-            .get(&9)
-            .and_then(|vals| vals.first())
-            .map(|v| match v {
-                ProtoValue::Varint(val) => *val,
-                _ => 0,
-            })
-            .unwrap_or(0);
+        let tokens = |field| match f4_fields.get(&field).and_then(|vals| vals.first()) {
+            Some(ProtoValue::Varint(value)) => *value,
+            _ => 0,
+        };
+        // Input includes the system prefix. Total output (3) already includes reasoning (10).
+        let input_tokens = tokens(1).saturating_add(tokens(2));
+        let output_tokens = tokens(3);
+        let cached_input_tokens = tokens(5);
+        let reasoning_tokens = tokens(10);
 
         // Find last_step_index from repeated field 20
         let mut last_step_index = None;
@@ -544,9 +517,11 @@ mod tests {
         out
     }
 
-    fn gen_metadata_row(input: u64, output: u64) -> Vec<u8> {
-        let mut usage = varint_field(2, input);
-        usage.extend(varint_field(3, output));
+    fn gen_metadata_row(tokens: &[(u32, u64)]) -> Vec<u8> {
+        let usage: Vec<_> = tokens
+            .iter()
+            .flat_map(|&(field, count)| varint_field(field, count))
+            .collect();
         let mut inner = bytes_field(19, b"gemini-4-neon");
         inner.extend(bytes_field(4, &usage));
         let mut pair = bytes_field(1, b"last_step_index");
@@ -574,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn event_ids_are_scoped_to_the_conversation() {
+    fn parses_usage_and_scopes_event_ids_to_each_conversation() {
         // Every conversation numbers its `gen_metadata` rows from 0, and the
         // storage layer keeps `source_event_id` unique per provider, so ids
         // from different conversations must never collide.
@@ -587,8 +562,18 @@ mod tests {
             "llmeter-antigravity-second-{}.db",
             std::process::id()
         ));
-        write_conversation(&first, &[gen_metadata_row(10, 1)]);
-        write_conversation(&second, &[gen_metadata_row(20, 2)]);
+        write_conversation(&first, &[gen_metadata_row(&[(2, 10), (3, 1)])]);
+        write_conversation(
+            &second,
+            &[gen_metadata_row(&[
+                (1, 5),
+                (2, 20),
+                (3, 9),
+                (5, 100),
+                (9, 2),
+                (10, 7),
+            ])],
+        );
 
         let mut usages = parse_antigravity_sqlite(&first)
             .unwrap()
@@ -605,7 +590,18 @@ mod tests {
             Some(first_id.as_str())
         );
         assert_ne!(from_first.source_event_id, from_second.source_event_id);
-        assert_eq!(from_second.counts.output_tokens, 2);
+        assert_eq!(from_first.counts.total_tokens, 11);
+        assert_eq!(
+            from_second.counts,
+            TokenCounts {
+                input_tokens: 25,
+                cached_input_tokens: 100,
+                cache_creation_input_tokens: 0,
+                output_tokens: 9,
+                reasoning_tokens: 7,
+                total_tokens: 134,
+            }
+        );
         let _ = std::fs::remove_file(first);
         let _ = std::fs::remove_file(second);
     }

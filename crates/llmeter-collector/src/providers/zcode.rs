@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use super::{ParsedUsage, PathMemo, ProviderAdapter, data_status, home_dir, project_name};
 use crate::sqlite::{open_read_only, table_has_columns};
 
-const ZCODE_PARSER_VERSION: u32 = 1;
+const ZCODE_PARSER_VERSION: u32 = 2;
 
 const REQUIRED_USAGE_COLUMNS: &[&str] = &[
     "id",
@@ -225,8 +225,6 @@ impl ProviderAdapter for ZCodeAdapter {
                 non_negative(cache_creation),
                 non_negative(cache_read),
             );
-            // ZCode's inputTokens already includes cached reads and its
-            // computedTotalTokens is the authoritative input + output sum.
             if input == 0 && output == 0 && reasoning == 0 && cache_creation == 0 && cache_read == 0
             {
                 continue;
@@ -236,6 +234,10 @@ impl ProviderAdapter for ZCodeAdapter {
             } else {
                 input.saturating_add(output)
             };
+            // ZCode includes both cache counters in the raw input and total.
+            let uncached_input = input
+                .saturating_sub(cache_read)
+                .saturating_sub(cache_creation);
             // An out-of-range started_at would drop the row and silently
             // undercount; stamping such rows with the sync time keeps their
             // tokens attributable.
@@ -244,7 +246,7 @@ impl ProviderAdapter for ZCodeAdapter {
             let project_path = directory.map(PathBuf::from);
             usages.push(ParsedUsage {
                 counts: TokenCounts {
-                    input_tokens: input,
+                    input_tokens: uncached_input,
                     cached_input_tokens: cache_read,
                     cache_creation_input_tokens: cache_creation,
                     output_tokens: output,
@@ -330,7 +332,7 @@ mod tests {
                     ('usage_3', 'sess_main', 'GLM-5.3', 'cancelled', 1790773592000,
                      0, 0, 0, 0, 0, 0),
                     ('usage_4', 'sess_sub', 'GLM-4.6', 'completed', 1790773600000,
-                     100, 20, 0, 0, 60, 120);",
+                     100, 20, 7, 10, 60, 0);",
             )
             .unwrap();
         drop(connection);
@@ -356,7 +358,7 @@ mod tests {
         assert_eq!(main.source_event_id.as_deref(), Some("usage_1"));
         assert_eq!(main.session_id.as_deref(), Some("sess_main"));
         assert_eq!(main.model.as_deref(), Some("GLM-5.3"));
-        assert_eq!(main.counts.input_tokens, 25531);
+        assert_eq!(main.counts.input_tokens, 6075);
         assert_eq!(main.counts.cached_input_tokens, 19456);
         assert_eq!(main.counts.output_tokens, 79);
         assert_eq!(main.counts.total_tokens, 25610);
@@ -371,7 +373,17 @@ mod tests {
         );
         let subagent = &parsed[1];
         assert_eq!(subagent.session_id.as_deref(), Some("sess_sub"));
-        assert_eq!(subagent.counts.total_tokens, 120);
+        assert_eq!(
+            subagent.counts,
+            TokenCounts {
+                input_tokens: 30,
+                cached_input_tokens: 60,
+                cache_creation_input_tokens: 10,
+                output_tokens: 20,
+                reasoning_tokens: 7,
+                total_tokens: 120,
+            }
+        );
         assert_eq!(subagent.project_name.as_deref(), Some("subagent"));
         let _ = fs::remove_dir_all(home);
     }
