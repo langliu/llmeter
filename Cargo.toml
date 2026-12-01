@@ -19,7 +19,7 @@ opt-level = 3
 
 [workspace.package]
 edition = "2024"
-version = "0.1.17"
+version = "0.1.18"
 publish = false
 
 [workspace.dependencies]
