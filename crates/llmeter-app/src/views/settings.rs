@@ -16,7 +16,7 @@ use crate::{
     app::{LLMeterView, ThemePreference},
     currency::DisplayCurrency,
     i18n::LocalePreference,
-    views::{palette::Palette, title_bar::window_grip},
+    views::{dashboard::workspace_header, palette::Palette},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,21 +59,19 @@ pub(crate) fn settings_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
 
     v_flex()
         .size_full()
-        .px_6()
-        .pb_3()
-        .child(
-            window_grip("page-heading")
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.foreground)
-                .child(t!("settings.title")),
-        )
+        .child(workspace_header(
+            t!("settings.title").to_string(),
+            None,
+            None,
+            p,
+        ))
         .child(
             h_flex()
                 .flex_1()
                 .min_h(px(0.0))
                 .items_start()
-                .pt_6()
+                .px_6()
+                .py_5()
                 .gap_8()
                 .child(section_nav(section, p, cx))
                 .child(
@@ -105,15 +103,15 @@ fn section_nav(
         let variant = if active {
             ButtonCustomVariant::new(cx)
                 .color(p.accent)
-                .foreground(p.foreground)
+                .foreground(p.link)
                 .hover(p.accent)
                 .active(p.accent)
         } else {
             ButtonCustomVariant::new(cx)
                 .color(p.transparent)
-                .foreground(p.foreground)
-                .hover(p.accent)
-                .active(p.accent)
+                .foreground(p.muted_foreground)
+                .hover(p.muted)
+                .active(p.muted)
         };
         nav = nav.child(
             Button::new(("settings-section", item as usize))
@@ -142,10 +140,11 @@ fn section_nav(
 fn card(p: Palette) -> gpui::Div {
     v_flex()
         .w_full()
-        .rounded_lg()
+        .rounded_xl()
         .border_1()
         .border_color(p.border)
         .bg(p.surface)
+        .when(!p.is_dark, |this| this.shadow_xs())
         .px_6()
         .pb_3()
         .pt_5()

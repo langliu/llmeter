@@ -27,13 +27,13 @@ fn config(dark: bool) -> ThemeConfig {
         success,
     ) = if dark {
         (
-            "#141518", "#1B1C20", "#101114", "#26272D", "#303138", "#EEEFF2", "#989AA6", "#2C2942",
-            "#A49BFF", "#62C99A",
+            "#13141A", "#1B1D25", "#0B0C10", "#252733", "#2C2F3D", "#F0F1F6", "#9A9DAA", "#2A2745",
+            "#A89FFF", "#62C99A",
         )
     } else {
         (
-            "#FAFAFB", "#FFFFFF", "#F3F3F5", "#EDEEF1", "#E3E4E8", "#22232A", "#686B78", "#EEEBFC",
-            "#6554C0", "#207A54",
+            "#F6F7FA", "#FFFFFF", "#ECEEF4", "#EAECF2", "#DFE2EC", "#1D1F27", "#606371", "#ECE8FD",
+            "#604EC2", "#207A54",
         )
     };
     let color = |value: &str| Some(gpui::SharedString::from(value.to_string()));
@@ -75,9 +75,9 @@ fn config(dark: bool) -> ThemeConfig {
             input: color(border),
             accent: color(accent),
             accent_foreground: color(foreground),
-            primary: color("#7160D5"),
+            primary: color("#6E5CD4"),
             primary_hover: color("#7463D7"),
-            primary_active: color("#6250C2"),
+            primary_active: color("#5D4BBF"),
             primary_foreground: color("#FFFFFF"),
             secondary: color(muted),
             secondary_hover: color(border),
@@ -125,7 +125,7 @@ fn config(dark: bool) -> ThemeConfig {
             tab_foreground: color(secondary),
             progress_bar: color(violet),
             slider_bar: color(violet),
-            switch: color("#7160D5"),
+            switch: color("#6E5CD4"),
             scrollbar_thumb: color(border),
             scrollbar_thumb_hover: color(secondary),
     };

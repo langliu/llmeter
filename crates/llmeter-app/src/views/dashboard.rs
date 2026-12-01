@@ -1,19 +1,15 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use chrono::{Datelike, Duration, Local, NaiveDate, Utc};
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, Hsla, IntoElement, MouseMoveEvent, Render, Rgba,
-    canvas, deferred, div, fill, point, prelude::*, px, relative, rgb, size, svg,
+    canvas, div, fill, img, point, prelude::*, px, relative, rgb, size, svg,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, TITLE_BAR_HEIGHT,
-    button::{Button, ButtonCustomVariant, ButtonVariants},
-    date_picker::DatePicker,
-    h_flex,
-    scroll::Scrollbar,
-    v_flex,
+    ActiveTheme, Disableable, Icon, IconName, TITLE_BAR_HEIGHT, button::Button,
+    date_picker::DatePicker, h_flex, scroll::Scrollbar, v_flex,
 };
 use llmeter_core::{Provider, ProviderDetection, ProviderStatus};
 use llmeter_storage::{DailyModelUsage, HalfHourUsage, ModelUsage, ProjectUsage, ProviderUsage};
@@ -23,8 +19,15 @@ use crate::{
     app::{LLMeterView, OverviewPeriod, OverviewProviderFilter, ThemePreference},
     state::UiSnapshot,
     views::{
-        limits::limits_page, palette::Palette, provider_brand::provider_logo,
-        sessions::sessions_page, settings::settings_page, title_bar::window_grip,
+        limits::{
+            LIMIT_PROVIDERS, format_percent, limits_page, relative_duration, relative_time,
+            window_label,
+        },
+        palette::Palette,
+        provider_brand::provider_logo,
+        sessions::sessions_page,
+        settings::settings_page,
+        title_bar::window_grip,
     },
 };
 
@@ -40,13 +43,10 @@ pub(crate) enum DashboardPage {
 }
 
 impl DashboardPage {
-    const ALL: [Self; 6] = [
-        Self::Overview,
-        Self::Sessions,
-        Self::Limits,
-        Self::Providers,
-        Self::Projects,
-        Self::Settings,
+    const GROUPS: [&'static [Self]; 3] = [
+        &[Self::Overview, Self::Sessions, Self::Limits],
+        &[Self::Providers, Self::Projects],
+        &[Self::Settings],
     ];
 
     fn label(self) -> String {
@@ -95,45 +95,55 @@ pub fn dashboard(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl Into
             .into_any_element(),
     };
 
-    let main = div().flex().flex_1().min_w(px(0.0)).child(
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .py_6()
-            .bg(p.background)
-            .text_color(p.foreground)
-            .overflow_hidden()
-            .child(
-                div()
-                    .id("main-scroll")
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .on_scroll(cx.listener(|view, _, _, cx| {
-                        view.heatmap
-                            .update(cx, |heatmap, cx| heatmap.clear_hover(cx));
-                    }))
-                    .child(content),
-            ),
-    );
+    let shell_bg = cx.theme().sidebar;
+    let main = div()
+        .flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .py(px(8.0))
+        .pr(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .rounded(px(14.0))
+                .border_1()
+                .border_color(p.border.opacity(if p.is_dark { 0.85 } else { 0.95 }))
+                .bg(p.background)
+                .text_color(p.foreground)
+                .when(!p.is_dark, |this| this.shadow_sm())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("main-scroll")
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .on_scroll(cx.listener(|view, _, _, cx| {
+                            view.heatmap
+                                .update(cx, |heatmap, cx| heatmap.clear_hover(cx));
+                        }))
+                        .child(content),
+                ),
+        );
 
     div()
         .relative()
         .flex()
         .size_full()
-        .bg(p.background)
-        .child(sidebar(view, active_page, cx))
+        .bg(shell_bg)
+        .child(sidebar(view, snapshot, active_page, cx))
         .child(main)
-        // Keep the empty top padding draggable even when the page scrolls.
+        // Keep the top chrome inset draggable without covering header controls.
         .child(
             window_grip("top-grip")
                 .absolute()
                 .top_0()
                 .left_0()
                 .w_full()
-                .h_6(),
+                .h(px(14.0)),
         )
 }
 
@@ -157,32 +167,37 @@ fn providers_page(view: &LLMeterView, snapshot: &UiSnapshot, p: Palette) -> gpui
         model_rows = model_rows.child(empty_state(t!("overview.models_pending").to_string(), p));
     }
 
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .px_6()
-        .child(page_heading(
+    v_flex()
+        .w_full()
+        .child(workspace_header(
             t!("providers.title").to_string(),
-            t!("providers.subtitle").to_string(),
+            Some(t!("providers.subtitle").to_string()),
+            None,
             p,
         ))
         .child(
-            div()
-                .flex()
+            v_flex()
+                .w_full()
                 .gap_4()
+                .px_6()
+                .py_5()
+                .child(
+                    div()
+                        .flex()
+                        .gap_4()
+                        .child(panel(
+                            t!("providers.usage_30").to_string(),
+                            provider_rows,
+                            p,
+                        ))
+                        .child(panel(t!("providers.model_30").to_string(), model_rows, p)),
+                )
                 .child(panel(
-                    t!("providers.usage_30").to_string(),
-                    provider_rows,
+                    t!("providers.status").to_string(),
+                    provider_statuses(snapshot, p),
                     p,
-                ))
-                .child(panel(t!("providers.model_30").to_string(), model_rows, p)),
+                )),
         )
-        .child(panel(
-            t!("providers.status").to_string(),
-            provider_statuses(snapshot, p),
-            p,
-        ))
         .into_any_element()
 }
 
@@ -196,17 +211,19 @@ fn projects_page(view: &LLMeterView, snapshot: &UiSnapshot, p: Palette) -> gpui:
             project_rows.child(empty_state(t!("overview.projects_pending").to_string(), p));
     }
 
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .px_6()
-        .child(page_heading(
+    v_flex()
+        .w_full()
+        .child(workspace_header(
             t!("projects.title").to_string(),
-            t!("projects.subtitle").to_string(),
+            Some(t!("projects.subtitle").to_string()),
+            None,
             p,
         ))
-        .child(panel(t!("projects.usage_30").to_string(), project_rows, p))
+        .child(v_flex().w_full().px_6().py_5().child(panel(
+            t!("projects.usage_30").to_string(),
+            project_rows,
+            p,
+        )))
         .into_any_element()
 }
 
@@ -216,33 +233,34 @@ fn overview_page(
     p: Palette,
     cx: &mut Context<LLMeterView>,
 ) -> gpui::AnyElement {
-    let heading = page_heading(
-        t!("nav.overview").to_string(),
-        t!("overview.subtitle").to_string(),
-        p,
-    );
     if snapshot.today_start.is_none() {
         return v_flex()
-            .gap_4()
-            .px_6()
-            .child(heading)
+            .w_full()
+            .child(workspace_header(
+                t!("nav.overview").to_string(),
+                Some(t!("overview.subtitle").to_string()),
+                None,
+                p,
+            ))
             .child(
-                surface_card(p).child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .child(empty_state(t!("overview.load_failed").to_string(), p))
-                        .child(
-                            Button::new("overview-retry")
-                                .debug_selector(|| "overview-retry-control".into())
-                                .outline()
-                                .label(t!("overview.retry").to_string())
-                                .disabled(view.snapshot_refreshing())
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.reload_snapshot(None);
-                                    cx.notify();
-                                })),
-                        ),
+                v_flex().w_full().px_6().py_5().child(
+                    surface_card(p).child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(empty_state(t!("overview.load_failed").to_string(), p))
+                            .child(
+                                Button::new("overview-retry")
+                                    .debug_selector(|| "overview-retry-control".into())
+                                    .outline()
+                                    .label(t!("overview.retry").to_string())
+                                    .disabled(view.snapshot_refreshing())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.reload_snapshot(None);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
                 ),
             )
             .into_any_element();
@@ -254,11 +272,20 @@ fn overview_page(
         .map(|model| model.total_tokens)
         .sum::<u64>()
         .max(1);
-    let mut ranking = v_flex().w_full().gap(px(10.0)).pr_2();
+    let mut ranking = v_flex().w_full().gap(px(9.0)).pr_2();
     for (index, model) in all_models.iter().enumerate() {
         let ratio = (model.total_tokens as f32 / model_total as f32).clamp(0.0, 1.0);
         let percent = ratio as f64 * 100.0;
-        let is_top = index == 0;
+        let (badge_bg, badge_fg, bar_color) = match index {
+            0 => (p.accent, p.link, p.link),
+            1 => (p.muted, p.foreground, p.link.opacity(0.76)),
+            2 => (p.muted, p.foreground, p.link.opacity(0.58)),
+            _ => (
+                p.muted.opacity(0.65),
+                p.muted_foreground,
+                p.link.opacity(0.42),
+            ),
+        };
         ranking = ranking.child(
             v_flex()
                 .debug_selector(move || format!("overview-model-row-{index}"))
@@ -283,17 +310,13 @@ fn overview_page(
                                         .px_1()
                                         .flex_shrink_0()
                                         .rounded_full()
-                                        .bg(if is_top { p.accent } else { p.muted })
+                                        .bg(badge_bg)
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if is_top {
-                                            p.link
-                                        } else {
-                                            p.muted_foreground
-                                        })
+                                        .text_color(badge_fg)
                                         .child((index + 1).to_string()),
                                 )
                                 .child(
@@ -334,13 +357,13 @@ fn overview_page(
                         .w_full()
                         .overflow_hidden()
                         .rounded_full()
-                        .bg(p.muted)
+                        .bg(p.muted.opacity(0.8))
                         .child(
                             div()
                                 .h_full()
                                 .w(relative(ratio))
                                 .rounded_full()
-                                .bg(if is_top { p.link } else { p.link.opacity(0.65) }),
+                                .bg(bar_color),
                         ),
                 ),
         );
@@ -368,31 +391,63 @@ fn overview_page(
         .iter()
         .filter(|day| day.total_tokens > 0)
         .count();
+    let divider = || {
+        div()
+            .my_3()
+            .w(px(1.0))
+            .flex_shrink_0()
+            .bg(p.border.opacity(0.75))
+    };
     let stats = h_flex()
         .w_full()
-        .gap_3()
-        .child(stat_card(
+        .items_stretch()
+        .rounded_xl()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
+        .when(!p.is_dark, |this| this.shadow_xs())
+        .overflow_hidden()
+        .child(stat_cell(
             t!("overview.today").to_string(),
             format_tokens(snapshot.today.total_tokens),
             view.format_cost(snapshot.today.estimated_cost_usd),
+            IconName::Sun,
+            true,
             p,
         ))
-        .child(stat_card(
+        .child(divider())
+        .child(stat_cell(
             t!("overview.days_7").to_string(),
             format_tokens(snapshot.seven_days.total_tokens),
-            view.format_cost(snapshot.seven_days.estimated_cost_usd),
+            kpi_cost_with_daily_avg(
+                snapshot.seven_days.total_tokens,
+                7,
+                view.format_cost(snapshot.seven_days.estimated_cost_usd),
+            ),
+            IconName::Calendar,
+            false,
             p,
         ))
-        .child(stat_card(
+        .child(divider())
+        .child(stat_cell(
             t!("overview.days_30").to_string(),
             format_tokens(snapshot.thirty_days.total_tokens),
-            view.format_cost(snapshot.thirty_days.estimated_cost_usd),
+            kpi_cost_with_daily_avg(
+                snapshot.thirty_days.total_tokens,
+                30,
+                view.format_cost(snapshot.thirty_days.estimated_cost_usd),
+            ),
+            IconName::ChartPie,
+            false,
             p,
         ))
-        .child(stat_card(
+        .child(divider())
+        .child(stat_cell(
             t!("overview.conversations").to_string(),
             format_tokens(snapshot.session_count),
             t!("overview.active_days", days = active_days).to_string(),
+            IconName::Inbox,
+            false,
             p,
         ));
     let ranking_body = if all_models.is_empty() {
@@ -405,7 +460,7 @@ fn overview_page(
         // Keep the model card bottom-aligned with the trend chart via `items_stretch`
         // without letting a long model list stretch the left column; overflow scrolls
         // smoothly inside the card.
-        let min_list_height = ((all_models.len().min(5) as f32) * 39.0).max(48.0);
+        let min_list_height = ((all_models.len().min(5) as f32) * 37.0).max(48.0);
         let models_scroll = view.overview_models_scroll.clone();
         div()
             .relative()
@@ -435,7 +490,7 @@ fn overview_page(
         .child(
             h_flex()
                 .w_full()
-                .items_baseline()
+                .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
@@ -447,7 +502,13 @@ fn overview_page(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(p.muted.opacity(0.75))
                         .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(p.muted_foreground)
                         .child(t!("overview.model_count", count = all_models.len())),
                 ),
@@ -455,7 +516,7 @@ fn overview_page(
         .child(ranking_body)
         .child(
             div()
-                .mt_4()
+                .mt_3()
                 .pt_3()
                 .border_t_1()
                 .border_color(p.border.opacity(0.75))
@@ -480,7 +541,7 @@ fn overview_page(
         *model_counts.entry(model.provider).or_default() += 1;
     }
     let mut share_bar = h_flex()
-        .h(px(8.0))
+        .h(px(7.0))
         .w_full()
         .gap(px(2.0))
         .overflow_hidden()
@@ -506,7 +567,7 @@ fn overview_page(
         .w_full()
         .grid()
         .grid_cols(card_columns)
-        .gap_3();
+        .gap(px(10.0));
     provider_cards = provider_cards.child(share_card(
         t!("overview.share_all").to_string(),
         if range.overview.total_tokens > 0 {
@@ -577,83 +638,136 @@ fn overview_page(
             .map(|usage| provider_model_detail(usage, &range.models, view, p)),
     };
 
-    let breakdown_pills = h_flex()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .child(token_breakdown_pill(
-            t!("overview.input").to_string(),
-            format_tokens(range.overview.input_tokens),
-            p,
-        ))
-        .child(token_breakdown_pill(
-            t!("overview.output").to_string(),
-            format_tokens(range.overview.output_tokens),
-            p,
-        ))
-        .child(token_breakdown_pill(
-            t!("overview.cached").to_string(),
-            format_tokens(range.overview.cached_input_tokens),
-            p,
-        ));
+    let breakdown_strip = token_breakdown_strip(
+        [
+            (
+                t!("overview.input").to_string(),
+                format_tokens(range.overview.input_tokens),
+                p.link,
+            ),
+            (
+                t!("overview.output").to_string(),
+                format_tokens(range.overview.output_tokens),
+                p.success,
+            ),
+            (
+                t!("overview.cached").to_string(),
+                format_tokens(range.overview.cached_input_tokens),
+                p.muted_foreground.opacity(0.65),
+            ),
+        ],
+        p,
+    );
 
-    let hero = surface_card(p)
-        .p_5()
+    let overall_cache_rate = period_cache_hit_rate(&range.providers);
+    let hero = div()
+        .flex()
+        .flex_col()
+        .rounded_xl()
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .when(!p.is_dark, |this| this.shadow_xs())
+        .overflow_hidden()
         .debug_selector(|| "overview-summary".into())
         .child(
             div()
                 .w_full()
+                .px_4()
+                .py_3p5()
+                .rounded_t(px(11.0))
+                .bg(p.link.opacity(if p.is_dark { 0.065 } else { 0.032 }))
+                .border_b_1()
+                .border_color(p.border.opacity(0.6))
                 .flex()
                 .flex_wrap()
                 .items_end()
                 .justify_between()
-                .gap_4()
+                .gap_3()
                 .child(
                     v_flex()
                         .items_start()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.muted_foreground)
                                 .child(t!("overview.token_total")),
                         )
                         .child(
                             div()
-                                .pt_1()
-                                .text_size(px(34.0))
-                                .line_height(px(40.0))
+                                .pt_0p5()
+                                .text_size(px(32.0))
+                                .line_height(px(36.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.foreground)
                                 .child(format_full_number(range.overview.total_tokens)),
                         )
                         .child(
                             h_flex()
-                                .pt_2()
-                                .items_baseline()
+                                .pt_1p5()
+                                .flex_wrap()
+                                .items_center()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.muted_foreground)
-                                        .child(t!("overview.estimated_cost")),
+                                    h_flex()
+                                        .items_baseline()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted_foreground)
+                                                .child(t!("overview.estimated_cost")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.foreground)
+                                                .child(view.format_cost(
+                                                    range.overview.estimated_cost_usd,
+                                                )),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.foreground)
-                                        .child(view.format_cost(range.overview.estimated_cost_usd)),
-                                ),
+                                .when_some(overall_cache_rate, |this, rate| {
+                                    this.child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(p.success.opacity(0.12))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.success)
+                                            .child(
+                                                t!(
+                                                    "overview.cache_hit_short",
+                                                    rate = format_detail_percentage(rate)
+                                                )
+                                                .to_string(),
+                                            ),
+                                    )
+                                }),
                         ),
                 )
-                .child(breakdown_pills),
+                .child(breakdown_strip),
         )
-        .child(div().pt_5().child(share_bar))
-        .child(div().w_full().pt_4().child(provider_grid))
-        .when_some(provider_detail, |this, detail| this.child(detail));
+        .child(
+            v_flex()
+                .w_full()
+                .p_4()
+                .child(share_bar)
+                .child(div().w_full().pt_3().child(provider_grid))
+                .when_some(provider_detail, |this, detail| this.child(detail)),
+        );
 
-    let show_half_hourly = !range.half_hourly.is_empty();
+    let has_half_hourly = !range.half_hourly.is_empty();
+    let empty_day_timeline = !has_half_hourly
+        && range.daily.is_empty()
+        && view
+            .overview_period
+            .uses_half_hour_trend(view.overview_custom_range);
+    let show_half_hourly = has_half_hourly || empty_day_timeline;
     let daily_series = (!show_half_hourly).then(|| build_daily_trend_series(&range.daily));
     let trend_peak = if show_half_hourly {
         range
@@ -730,21 +844,43 @@ fn overview_page(
                     this.child(
                         div()
                             .flex_shrink_0()
-                            .px(px(10.0))
-                            .py(px(2.0))
+                            .px(px(9.0))
+                            .py(px(1.5))
                             .rounded_full()
-                            .border_1()
-                            .border_color(p.border.opacity(0.75))
-                            .bg(p.background)
+                            .bg(p.muted.opacity(0.75))
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.muted_foreground)
                             .child(trend_peak_label),
+                    )
+                })
+                .when(trend_peak == 0 && empty_day_timeline, |this| {
+                    this.child(
+                        h_flex()
+                            .id("overview-trend-switch-week")
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .px(px(9.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(p.accent)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.link)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(p.link.opacity(0.18)))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.set_overview_period(OverviewPeriod::Week, cx);
+                            }))
+                            .child(t!("overview.view_week_trend"))
+                            .child(Icon::new(IconName::ChevronRight).size(px(11.0))),
                     )
                 }),
         )
         .child(
             div()
-                .pt_4()
+                .pt_3()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
@@ -752,50 +888,532 @@ fn overview_page(
                 .child(trend_body),
         );
 
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .px_6()
+    let overview_subtitle = overview_live_subtitle(snapshot, Utc::now());
+    v_flex()
+        .w_full()
+        .child(workspace_header(
+            t!("nav.overview").to_string(),
+            Some(overview_subtitle),
+            Some(overview_period_filter(view, p, cx).into_any_element()),
+            p,
+        ))
         .child(
-            div()
-                .flex()
+            v_flex()
+                .w_full()
+                .gap_3p5()
+                .px_6()
+                .pt_4()
+                .pb_5()
+                .child(stats)
+                .child(
+                    div()
+                        .flex()
+                        // Both columns share one height so the trend chart and model
+                        // ranking align flush at the bottom without leaving a gap.
+                        .items_stretch()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .child(hero)
+                                .child(trend_card),
+                        )
+                        .child(
+                            div()
+                                .w(px(356.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .child(heatmap(view, p, cx))
+                                .child(model_ranking),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_stretch()
+                        .gap_4()
+                        .child(limits_snapshot_card(view, p, cx))
+                        .child(top_projects_card(snapshot, view, p, cx)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn overview_live_subtitle(snapshot: &UiSnapshot, now: chrono::DateTime<Utc>) -> String {
+    let mut parts = vec![t!("overview.subtitle").to_string()];
+    let connected_agents = snapshot
+        .detections
+        .iter()
+        .filter(|detection| {
+            matches!(
+                detection.status,
+                ProviderStatus::DataFound | ProviderStatus::Installed
+            )
+        })
+        .count();
+    if connected_agents > 0 {
+        parts.push(t!("overview.active_agents", count = connected_agents).to_string());
+    }
+    if let Some(last_sync) = snapshot.last_sync {
+        parts.push(
+            t!(
+                "overview.synced_status",
+                time = relative_time(last_sync, now)
+            )
+            .to_string(),
+        );
+    }
+    parts.join(" · ")
+}
+
+fn kpi_cost_with_daily_avg(total_tokens: u64, days: u64, cost: String) -> String {
+    if total_tokens == 0 || days == 0 {
+        return cost;
+    }
+    let avg = format_tokens(total_tokens / days);
+    format!("{cost} · {}", t!("overview.daily_avg", value = avg))
+}
+
+fn period_cache_hit_rate(providers: &[ProviderUsage]) -> Option<f64> {
+    let mut total_prompt = 0u64;
+    let mut total_cached = 0u64;
+    for provider in providers {
+        total_prompt = total_prompt.saturating_add(total_prompt_input(
+            provider.provider,
+            provider.input_tokens,
+            provider.cached_input_tokens,
+            provider.cache_creation_input_tokens,
+        ));
+        total_cached = total_cached.saturating_add(provider.cached_input_tokens);
+    }
+    (total_prompt > 0 && total_cached > 0).then(|| cache_hit_rate(total_cached, total_prompt))
+}
+
+fn current_streak(daily: &[llmeter_storage::DailyUsage], today: NaiveDate) -> usize {
+    let active: HashSet<NaiveDate> = daily
+        .iter()
+        .filter(|day| day.total_tokens > 0)
+        .filter_map(|day| NaiveDate::parse_from_str(&day.day, "%Y-%m-%d").ok())
+        .collect();
+    let mut cursor = if active.contains(&today) {
+        today
+    } else if active.contains(&(today - Duration::days(1))) {
+        today - Duration::days(1)
+    } else {
+        return 0;
+    };
+    let mut streak = 0usize;
+    while active.contains(&cursor) {
+        streak += 1;
+        cursor -= Duration::days(1);
+    }
+    streak
+}
+
+fn limits_snapshot_card(
+    view: &LLMeterView,
+    p: Palette,
+    cx: &mut Context<LLMeterView>,
+) -> impl IntoElement {
+    let now = Utc::now();
+    let items: Vec<_> = LIMIT_PROVIDERS
+        .into_iter()
+        .filter_map(|provider| {
+            let limits = view.limits.provider(provider)?;
+            (!limits.windows.is_empty()).then_some((provider, limits))
+        })
+        .take(4)
+        .collect();
+
+    let mut body = v_flex().w_full().flex_1().gap_2p5().pt_3();
+    if items.is_empty() {
+        body = body.justify_center().child(
+            h_flex()
+                .w_full()
                 .items_center()
                 .justify_between()
-                .gap_4()
-                .child(heading)
-                .child(overview_period_filter(view, p, cx)),
-        )
-        .child(stats)
-        .child(
-            div()
-                .flex()
-                // Both columns share one height so the trend chart and model
-                // ranking align flush at the bottom without leaving a gap.
-                .items_stretch()
-                .gap_4()
+                .gap_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(p.border.opacity(0.65))
+                .bg(p.background)
+                .px_3p5()
+                .py_3()
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(hero)
-                        .child(trend_card),
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(t!("overview.limits_snapshot_empty")),
                 )
                 .child(
+                    Button::new("overview-limits-refresh")
+                        .outline()
+                        .compact()
+                        .icon(IconName::RefreshCw)
+                        .loading(view.limits_refreshing)
+                        .disabled(view.limits_refreshing)
+                        .label(t!("limits.refresh").to_string())
+                        .on_click(cx.listener(|view, _, _, cx| view.refresh_limits(cx))),
+                ),
+        );
+    } else {
+        for (provider, limits) in items {
+            let plan = limits
+                .plan
+                .as_deref()
+                .filter(|plan| !plan.is_empty())
+                .map(str::to_string);
+            let mut windows_row = h_flex().w_full().gap_3();
+            for window in limits.windows.iter().take(2) {
+                let ratio = (window.used_percent / 100.0).clamp(0.0, 1.0) as f32;
+                let is_danger = window.quota_exceeded || window.used_percent >= 90.0;
+                let is_warning = !is_danger && window.used_percent >= 75.0;
+                let bar_color = if is_danger {
+                    p.danger
+                } else if is_warning {
+                    p.warning
+                } else {
+                    p.link
+                };
+                let value_color = if is_danger {
+                    p.danger
+                } else if is_warning {
+                    p.warning
+                } else {
+                    p.foreground
+                };
+                let value_text = if window.quota_exceeded {
+                    t!("limits.quota_exceeded").to_string()
+                } else if window.usage_known {
+                    format_percent(window.used_percent)
+                } else {
+                    t!("limits.usage_unknown").to_string()
+                };
+                let reset = window.reset_at.map(|reset| relative_duration(reset, now));
+
+                windows_row = windows_row.child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_baseline()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(p.muted_foreground)
+                                        .child(window_label(&window.key)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_baseline()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(value_color)
+                                                .child(value_text),
+                                        )
+                                        .when_some(reset, |this, text| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.muted_foreground)
+                                                    .child(text),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h(px(5.0))
+                                .w_full()
+                                .overflow_hidden()
+                                .rounded_full()
+                                .bg(p.muted)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .rounded_full()
+                                        .bg(bar_color),
+                                ),
+                        ),
+                );
+            }
+
+            body = body.child(
+                v_flex()
+                    .id(format!("overview-limit-{}", provider.as_str()))
+                    .w_full()
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(p.border.opacity(0.65))
+                    .bg(p.background)
+                    .cursor_pointer()
+                    .hover(move |style| style.border_color(p.link.opacity(0.5)))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.navigate(DashboardPage::Limits, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap_2()
+                                    .child(provider_logo(provider, 18.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child(provider.display_name()),
+                                    )
+                                    .when_some(plan, |this, plan| {
+                                        this.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(p.muted)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.muted_foreground)
+                                                .child(plan),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted_foreground)
+                                    .child(relative_time(limits.captured_at, now)),
+                            ),
+                    )
+                    .child(windows_row),
+            );
+        }
+    }
+
+    surface_card(p)
+        .flex_1()
+        .min_w(px(0.0))
+        .debug_selector(|| "overview-limits-snapshot".into())
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
                     div()
-                        .w(px(356.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(heatmap(view, p, cx))
-                        .child(model_ranking),
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(t!("overview.limits_snapshot")),
+                )
+                .child(
+                    h_flex()
+                        .id("overview-limits-all")
+                        .items_center()
+                        .gap_0p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .cursor_pointer()
+                        .hover(move |style| style.text_color(p.link))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.navigate(DashboardPage::Limits, cx);
+                        }))
+                        .child(t!("overview.view_all"))
+                        .child(Icon::new(IconName::ChevronRight).size(px(12.0))),
                 ),
         )
-        .into_any_element()
+        .child(body)
+}
+
+fn top_projects_card(
+    snapshot: &UiSnapshot,
+    view: &LLMeterView,
+    p: Palette,
+    cx: &mut Context<LLMeterView>,
+) -> impl IntoElement {
+    let projects: Vec<&ProjectUsage> = snapshot
+        .projects
+        .iter()
+        .filter(|project| project.total_tokens > 0)
+        .take(5)
+        .collect();
+    let total = snapshot
+        .projects
+        .iter()
+        .map(|project| project.total_tokens)
+        .sum::<u64>()
+        .max(1);
+
+    let mut body = v_flex().w_full().flex_1().gap(px(9.0)).pt_3();
+    if projects.is_empty() {
+        body = body.child(empty_state(t!("overview.projects_pending").to_string(), p));
+    } else {
+        for (index, project) in projects.into_iter().enumerate() {
+            let ratio = (project.total_tokens as f32 / total as f32).clamp(0.0, 1.0);
+            let percent = ratio as f64 * 100.0;
+            let bar_color = match index {
+                0 => p.link,
+                1 => p.link.opacity(0.76),
+                2 => p.link.opacity(0.58),
+                _ => p.link.opacity(0.42),
+            };
+            let project_name = project.project_name.clone();
+            let click_name = project_name.clone();
+            body = body.child(
+                v_flex()
+                    .id(("overview-project-row", index))
+                    .w_full()
+                    .gap(px(5.0))
+                    .rounded_md()
+                    .px_1()
+                    .py_0p5()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(p.muted.opacity(0.5)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_session_project(Some(click_name.clone()), cx);
+                        view.navigate(DashboardPage::Sessions, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::new(IconName::Folder)
+                                            .size(px(13.0))
+                                            .flex_shrink_0()
+                                            .text_color(if index == 0 {
+                                                p.link
+                                            } else {
+                                                p.muted_foreground
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child(project_name),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(p.muted_foreground).child(
+                                        format!(
+                                            "{} · {}",
+                                            format_tokens(project.total_tokens),
+                                            view.format_cost(project.estimated_cost_usd)
+                                        ),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(38.0))
+                                            .text_right()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child(format!("{percent:.0}%")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(4.0))
+                            .w_full()
+                            .overflow_hidden()
+                            .rounded_full()
+                            .bg(p.muted.opacity(0.8))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded_full()
+                                    .bg(bar_color),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    surface_card(p)
+        .w(px(356.0))
+        .flex_shrink_0()
+        .debug_selector(|| "overview-top-projects".into())
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(t!("overview.top_projects")),
+                )
+                .child(
+                    h_flex()
+                        .id("overview-projects-all")
+                        .items_center()
+                        .gap_0p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .cursor_pointer()
+                        .hover(move |style| style.text_color(p.link))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.navigate(DashboardPage::Projects, cx);
+                        }))
+                        .child(t!("overview.view_all"))
+                        .child(Icon::new(IconName::ChevronRight).size(px(12.0))),
+                ),
+        )
+        .child(body)
 }
 
 fn overview_period_filter(
@@ -812,8 +1430,8 @@ fn overview_period_filter(
         .gap(px(2.0))
         .rounded_lg()
         .border_1()
-        .border_color(p.border)
-        .bg(p.surface);
+        .border_color(p.border.opacity(0.6))
+        .bg(p.muted);
     for (index, period) in OverviewPeriod::ALL.into_iter().enumerate() {
         let active = view.overview_period == period;
         switcher = switcher.child(
@@ -827,13 +1445,14 @@ fn overview_period_filter(
                 .text_xs()
                 .cursor_pointer()
                 .when(active, |this| {
-                    this.bg(p.accent)
+                    this.when(!p.is_dark, |this| this.bg(p.surface).shadow_xs())
+                        .when(p.is_dark, |this| this.bg(p.accent))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.link)
                 })
                 .when(!active, |this| {
                     this.text_color(p.muted_foreground).hover(move |style| {
-                        style.bg(p.muted.opacity(0.65)).text_color(p.foreground)
+                        style.bg(p.surface.opacity(0.55)).text_color(p.foreground)
                     })
                 })
                 .child(period.label())
@@ -873,32 +1492,72 @@ fn surface_card(p: Palette) -> gpui::Div {
         .bg(p.surface)
         .border_1()
         .border_color(p.border)
+        .when(!p.is_dark, |this| this.shadow_xs())
 }
 
-fn stat_card(label: String, value: String, subtitle: String, p: Palette) -> impl IntoElement {
+fn stat_cell(
+    label: String,
+    value: String,
+    subtitle: String,
+    icon: IconName,
+    highlight: bool,
+    p: Palette,
+) -> impl IntoElement {
+    let icon_fg = if highlight {
+        p.link
+    } else {
+        p.muted_foreground.opacity(0.75)
+    };
     v_flex()
+        .relative()
         .flex_1()
         .min_w(px(0.0))
-        .gap_1()
+        .gap_0p5()
         .px_4()
         .py_3()
-        .rounded_xl()
-        .border_1()
-        .border_color(p.border)
-        .bg(p.surface)
+        .when(highlight, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(16.0))
+                    .right(px(16.0))
+                    .h(px(2.0))
+                    .rounded_b_full()
+                    .bg(p.link),
+            )
+        })
         .child(
-            div()
-                .truncate()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.muted_foreground)
-                .child(label),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if highlight {
+                            p.link
+                        } else {
+                            p.muted_foreground
+                        })
+                        .child(label),
+                )
+                .child(
+                    Icon::new(icon)
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(icon_fg),
+                ),
         )
         .child(
             div()
                 .truncate()
-                .text_size(px(24.0))
-                .line_height(px(30.0))
+                .text_size(px(23.0))
+                .line_height(px(28.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(p.foreground)
                 .whitespace_nowrap()
@@ -908,34 +1567,58 @@ fn stat_card(label: String, value: String, subtitle: String, p: Palette) -> impl
             div()
                 .truncate()
                 .text_xs()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(p.muted_foreground)
                 .child(subtitle),
         )
 }
 
-fn token_breakdown_pill(label: String, value: String, p: Palette) -> impl IntoElement {
-    v_flex()
-        .min_w(px(76.0))
-        .px(px(10.0))
-        .py(px(7.0))
+fn token_breakdown_strip(items: [(String, String, Hsla); 3], p: Palette) -> impl IntoElement {
+    let mut strip = h_flex()
+        .items_stretch()
         .rounded_lg()
         .border_1()
-        .border_color(p.border.opacity(0.75))
-        .bg(p.background)
-        .gap(px(2.0))
-        .child(div().text_xs().text_color(p.muted_foreground).child(label))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.foreground)
-                .child(value),
-        )
+        .border_color(p.border.opacity(0.85))
+        .bg(p.surface)
+        .when(!p.is_dark, |this| this.shadow_xs());
+    for (index, (label, value, dot_color)) in items.into_iter().enumerate() {
+        if index > 0 {
+            strip = strip.child(
+                div()
+                    .my_2()
+                    .w(px(1.0))
+                    .flex_shrink_0()
+                    .bg(p.border.opacity(0.65)),
+            );
+        }
+        strip = strip.child(
+            v_flex()
+                .min_w(px(74.0))
+                .px(px(11.0))
+                .py(px(6.5))
+                .gap(px(2.0))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(5.0)).rounded_full().bg(dot_color))
+                        .child(div().text_xs().text_color(p.muted_foreground).child(label)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(value),
+                ),
+        );
+    }
+    strip
 }
 
 pub(crate) fn provider_card_columns(width: f32) -> u16 {
-    const GAP: f32 = 12.0;
-    const MIN_COLUMN: f32 = 160.0;
+    const GAP: f32 = 10.0;
+    const MIN_COLUMN: f32 = 120.0;
     if width <= 0.0 {
         return 3;
     }
@@ -954,26 +1637,27 @@ fn share_card(
     cx: &mut Context<LLMeterView>,
 ) -> impl IntoElement {
     let marker = match provider {
-        Some(provider) => provider_logo(provider, 20.0),
-        None => all_models_icon(20.0, if selected { p.link } else { p.foreground }),
+        Some(provider) => provider_logo(provider, 18.0),
+        None => all_models_icon(18.0, if selected { p.link } else { p.foreground }),
     };
     let dot_color = provider.map(|provider| provider_color(provider, p));
     let provider_key = provider.map(Provider::as_str).unwrap_or("all");
+    let resting_bg = p.background;
     div()
         .id(format!("overview-provider-card-{provider_key}"))
         .w_full()
         .rounded_lg()
         .border_1()
         .border_color(if selected {
-            p.link.opacity(0.8)
+            p.link.opacity(0.7)
         } else {
             p.border.opacity(0.75)
         })
-        .bg(if selected { p.accent } else { p.background })
+        .bg(if selected { p.accent } else { resting_bg })
         .px_3()
-        .py_3()
+        .py_2p5()
         .cursor_pointer()
-        .hover(move |style| style.border_color(p.link.opacity(0.55)).bg(p.accent))
+        .hover(move |style| style.border_color(p.link.opacity(0.5)).bg(p.accent))
         .on_click(cx.listener(move |view, _, _, cx| {
             let filter = match provider {
                 Some(provider) => OverviewProviderFilter::Provider(provider),
@@ -986,12 +1670,12 @@ fn share_card(
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_1p5()
                 .child(
                     h_flex()
                         .min_w(px(0.0))
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .child(marker)
                         .child(
                             div()
@@ -1004,38 +1688,40 @@ fn share_card(
                         ),
                 )
                 .when_some(dot_color, |this, color| {
-                    this.child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(color))
+                    this.child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(color))
                 }),
+        )
+        .child(
+            div()
+                .pt_1p5()
+                .text_size(px(17.0))
+                .line_height(px(22.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if selected { p.link } else { p.foreground })
+                .child(format!("{percent:.2}%")),
         )
         .child(
             h_flex()
                 .w_full()
-                .pt_2()
-                .items_baseline()
+                .pt_1()
+                .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_1()
                 .child(
                     div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if selected { p.link } else { p.foreground })
-                        .child(format!("{percent:.2}%")),
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.foreground.opacity(0.78))
+                        .child(format_tokens(tokens)),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
                         .text_color(p.muted_foreground)
-                        .child(format_tokens(tokens)),
+                        .child(t!("overview.model_count", count = models)),
                 ),
-        )
-        .child(
-            div()
-                .pt_1()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(t!("overview.model_count", count = models)),
         )
 }
 
@@ -1319,235 +2005,287 @@ fn format_detail_percentage(value: f64) -> String {
 
 fn sidebar(
     view: &LLMeterView,
+    snapshot: &UiSnapshot,
     active_page: DashboardPage,
     cx: &mut Context<LLMeterView>,
 ) -> impl IntoElement {
     let p = Palette::from_app(cx);
     let sidebar_foreground = cx.theme().sidebar_foreground;
-    let sidebar_background = cx.theme().sidebar;
 
-    let mut navigation = div().flex().flex_col().gap_1().pt_6();
-    for page in DashboardPage::ALL {
-        let item = page.label();
-        let is_active = page == active_page;
-        let variant = if is_active {
-            ButtonCustomVariant::new(cx)
-                .color(p.accent)
-                .foreground(p.link)
-                .hover(p.accent)
-                .active(p.accent)
-        } else {
-            ButtonCustomVariant::new(cx)
-                .color(gpui::transparent_black())
-                .foreground(p.muted_foreground)
-                .hover(p.muted)
-                .active(p.muted)
-        };
-        navigation = navigation.child(
-            Button::new(item.clone())
-                .custom(variant)
-                .selected(is_active)
-                .icon(page.icon())
-                .w_full()
-                .h(px(34.0))
-                .text_sm()
-                .justify_start()
-                .child(div().flex_1().min_w(px(0.0)).child(item))
-                .on_click(cx.listener(move |view, _, _, cx| view.navigate(page, cx))),
-        );
+    let mut navigation = v_flex().w_full().gap_0p5().pt_5();
+    for (group_index, group) in DashboardPage::GROUPS.into_iter().enumerate() {
+        if group_index > 0 {
+            navigation =
+                navigation.child(div().my_1p5().mx_2().h(px(1.0)).bg(p.border.opacity(0.65)));
+        }
+        for &page in group {
+            let item = page.label();
+            let is_active = page == active_page;
+            let hover_bg = p.surface.opacity(if p.is_dark { 0.48 } else { 0.65 });
+            navigation = navigation.child(
+                h_flex()
+                    .id(("sidebar-nav", page as usize))
+                    .relative()
+                    .w_full()
+                    .h(px(34.0))
+                    .px_2p5()
+                    .gap_2p5()
+                    .items_center()
+                    .rounded_lg()
+                    .border_1()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(is_active, |this| {
+                        this.bg(p.surface)
+                            .border_color(p.border.opacity(if p.is_dark { 0.9 } else { 0.85 }))
+                            .when(!p.is_dark, |this| this.shadow_xs())
+                            .text_color(p.foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!is_active, |this| {
+                        this.border_color(p.transparent)
+                            .text_color(p.muted_foreground)
+                            .hover(move |style| style.bg(hover_bg).text_color(p.foreground))
+                    })
+                    .child(
+                        Icon::new(page.icon())
+                            .size(px(15.0))
+                            .flex_shrink_0()
+                            .when(is_active, |this| this.text_color(p.link)),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(item))
+                    .on_click(cx.listener(move |view, _, _, cx| view.navigate(page, cx))),
+            );
+        }
     }
+
     div()
         .flex()
         .flex_col()
-        .w(px(196.0))
+        .w(px(200.0))
         .flex_shrink_0()
         .px_3()
-        .pb_4()
+        .pb_3()
         .when(cfg!(target_os = "macos"), |this| this.pt(TITLE_BAR_HEIGHT))
         .when(!cfg!(target_os = "macos"), |this| this.pt_4())
-        .bg(sidebar_background)
-        .border_r_1()
-        .border_color(p.border)
         .text_color(sidebar_foreground)
         .child(
             window_grip("sidebar-grip")
                 .flex()
-                .flex_col()
-                .px_2()
+                .items_center()
+                .px_1p5()
                 .pt_3()
-                .gap_2()
+                .gap_2p5()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
+                        .size(px(32.0))
+                        .flex_shrink_0()
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .child(img("menu-bar-icon.png").size_full()),
+                )
+                .child(
+                    v_flex()
+                        .min_w(px(0.0))
+                        .gap(px(1.0))
                         .child(
                             div()
-                                .size(px(24.0))
-                                .rounded_md()
-                                .bg(p.link)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(p.surface)
-                                .text_sm()
+                                .truncate()
+                                .text_size(px(15.0))
+                                .line_height(px(18.0))
                                 .font_weight(FontWeight::BOLD)
-                                .child("L"),
+                                .text_color(p.foreground)
+                                .child(t!("app.name")),
                         )
                         .child(
                             div()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(t!("app.name")),
+                                .truncate()
+                                .text_size(px(11.0))
+                                .line_height(px(14.0))
+                                .text_color(p.muted_foreground)
+                                .child(t!("app.tagline")),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(t!("app.tagline")),
                 ),
         )
         .child(navigation)
         .child(div().flex_1())
+        .child(sidebar_today_pulse(view, snapshot, p, cx))
         .child(sidebar_footer(view, p, cx))
 }
 
-/// Bottom sidebar row: quick theme switching and a GitHub star badge. The
-/// theme menu opens upward because the row sits at the window edge.
+fn sidebar_today_pulse(
+    view: &LLMeterView,
+    snapshot: &UiSnapshot,
+    p: Palette,
+    cx: &mut Context<LLMeterView>,
+) -> impl IntoElement {
+    let card_bg = p.surface.opacity(if p.is_dark { 0.6 } else { 0.8 });
+    let hover_bg = p.surface;
+    v_flex()
+        .id("sidebar-today-pulse")
+        .w_full()
+        .mb_2p5()
+        .px_3()
+        .py_2p5()
+        .gap_1()
+        .rounded_xl()
+        .border_1()
+        .border_color(p.border.opacity(0.8))
+        .bg(card_bg)
+        .when(!p.is_dark, |this| this.shadow_xs())
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg).border_color(p.link.opacity(0.45)))
+        .on_click(cx.listener(|view, _, _, cx| view.navigate(DashboardPage::Overview, cx)))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(6.0)).rounded_full().bg(p.success))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.muted_foreground)
+                                .child(t!("overview.today")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .child(view.format_cost(snapshot.today.estimated_cost_usd)),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_base()
+                        .line_height(px(20.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.foreground)
+                        .child(format_tokens(snapshot.today.total_tokens)),
+                )
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .size(px(12.0))
+                        .text_color(p.muted_foreground.opacity(0.7)),
+                ),
+        )
+}
+
+/// Bottom sidebar row: inline 3-way theme segmented pill and a compact GitHub
+/// star badge.
 fn sidebar_footer(
     view: &LLMeterView,
     p: Palette,
     cx: &mut Context<LLMeterView>,
 ) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .px_2()
-        .pt_2()
-        .child(
-            div()
-                .relative()
-                .child(
-                    Button::new("sidebar-theme")
-                        .outline()
-                        .compact()
-                        .rounded_full()
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.theme_menu_open = !view.theme_menu_open;
-                            cx.notify();
-                        }))
-                        .child(theme_option_icon(view.theme_pref, p.muted_foreground)),
-                )
-                .when(view.theme_menu_open, |this| {
-                    this.child(deferred(theme_menu(view, p, cx)).with_priority(1))
-                }),
-        )
-        .child(
-            Button::new("sidebar-star")
-                .outline()
-                .compact()
-                .rounded_full()
-                .on_click(cx.listener(|_view, _, _, cx| {
-                    cx.open_url(llmeter_collector::repo::GITHUB_REPO_URL);
-                }))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(Icon::new(IconName::Github).size_3())
-                        .child(div().text_xs().text_color(p.muted_foreground).child("Star"))
-                        .when_some(view.star_count, |this, count| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(count.to_string()),
-                            )
-                        }),
-                ),
-        )
-}
-
-fn theme_menu(
-    view: &LLMeterView,
-    p: Palette,
-    cx: &mut Context<LLMeterView>,
-) -> gpui::Stateful<gpui::Div> {
     let options = [
         ThemePreference::Light,
         ThemePreference::Dark,
         ThemePreference::System,
     ];
-    let mut menu = v_flex()
-        .id("sidebar-theme-menu")
-        .absolute()
-        .bottom_full()
-        .left_0()
-        .mb_1()
-        .w(px(112.0))
-        .gap_0p5()
+    let mut theme_switcher = h_flex()
+        .id("sidebar-theme-switcher")
+        .h(px(28.0))
+        .p(px(2.0))
+        .gap(px(2.0))
+        .items_center()
         .rounded_lg()
         .border_1()
-        .border_color(p.border)
-        .bg(p.popover)
-        .shadow_md()
-        .p_1()
-        .occlude();
+        .border_color(p.border.opacity(0.65))
+        .bg(p.border.opacity(if p.is_dark { 0.4 } else { 0.5 }));
     for (index, preference) in options.into_iter().enumerate() {
         let is_selected = view.theme_pref == preference;
-        // Subtle highlight instead of the default solid selected fill, which
-        // reads as a heavy block next to the small menu.
-        let variant = if is_selected {
-            ButtonCustomVariant::new(cx)
-                .color(p.muted)
-                .foreground(p.foreground)
-                .hover(p.muted)
-                .active(p.muted)
-        } else {
-            ButtonCustomVariant::new(cx)
-                .color(gpui::transparent_black())
-                .foreground(p.muted_foreground)
-                .hover(p.muted)
-                .active(p.muted)
-        };
         let icon_color = if is_selected {
-            p.foreground
+            p.link
         } else {
             p.muted_foreground
         };
-        // Button centers its built-in icon+label pair; build the row as a
-        // full-width child so the icon and text sit flush left.
-        menu = menu.child(
-            Button::new(("sidebar-theme-item", index))
-                .custom(variant)
-                .compact()
-                .w_full()
-                .h(px(30.0))
-                .text_sm()
-                .justify_start()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_1p5()
-                        .child(theme_option_icon(preference, icon_color))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .child(preference.label()),
-                        ),
-                )
+        theme_switcher = theme_switcher.child(
+            div()
+                .id(("sidebar-theme-item", index))
+                .size(px(22.0))
+                .rounded_md()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(is_selected, |this| {
+                    this.bg(if p.is_dark { p.accent } else { p.surface })
+                        .when(!p.is_dark, |this| this.shadow_xs())
+                })
+                .when(!is_selected, |this| {
+                    this.hover(move |style| style.bg(p.surface.opacity(0.5)))
+                })
+                .child(theme_option_icon(preference, icon_color))
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.theme_menu_open = false;
                     view.set_theme_preference(preference, window, cx);
                 })),
         );
     }
-    menu
+
+    let star_bg = p.surface.opacity(if p.is_dark { 0.55 } else { 0.78 });
+    let star_hover = p.surface;
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pt_2p5()
+        .border_t_1()
+        .border_color(p.border.opacity(0.65))
+        .child(theme_switcher)
+        .child(
+            h_flex()
+                .id("sidebar-star")
+                .h(px(28.0))
+                .px_2p5()
+                .items_center()
+                .gap_1p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(p.border.opacity(0.8))
+                .bg(star_bg)
+                .cursor_pointer()
+                .hover(move |style| style.bg(star_hover).border_color(p.link.opacity(0.45)))
+                .on_click(cx.listener(|_view, _, _, cx| {
+                    cx.open_url(llmeter_collector::repo::GITHUB_REPO_URL);
+                }))
+                .child(
+                    Icon::new(IconName::Github)
+                        .size(px(12.0))
+                        .text_color(p.foreground),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.muted_foreground)
+                        .child("Star"),
+                )
+                .when_some(view.star_count.filter(|&count| count > 0), |this, count| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child(count.to_string()),
+                    )
+                }),
+        )
 }
 
 /// Icon for a theme option; "system" uses a monitor glyph that is not part
@@ -1555,11 +2293,11 @@ fn theme_menu(
 fn theme_option_icon(preference: ThemePreference, color: gpui::Hsla) -> AnyElement {
     match preference {
         ThemePreference::Light => Icon::new(IconName::Sun)
-            .size_3()
+            .size(px(12.0))
             .text_color(color)
             .into_any_element(),
         ThemePreference::Dark => Icon::new(IconName::Moon)
-            .size_3()
+            .size(px(12.0))
             .text_color(color)
             .into_any_element(),
         ThemePreference::System => svg()
@@ -1570,23 +2308,51 @@ fn theme_option_icon(preference: ThemePreference, color: gpui::Hsla) -> AnyEleme
     }
 }
 
-fn page_heading(title: String, subtitle: String, p: Palette) -> impl IntoElement {
-    window_grip("page-heading")
-        .flex()
-        .flex_col()
-        .gap_1()
+pub(crate) fn workspace_header(
+    title: String,
+    subtitle: Option<String>,
+    trailing: Option<AnyElement>,
+    p: Palette,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_6()
+        .py_3p5()
+        .rounded_t(px(13.0))
+        .border_b_1()
+        .border_color(p.border.opacity(0.75))
+        .bg(if p.is_dark {
+            p.surface.opacity(0.55)
+        } else {
+            p.surface
+        })
         .child(
-            div()
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
+            window_grip("page-heading")
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_lg()
+                        .line_height(px(24.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.foreground)
+                        .child(title),
+                )
+                .when_some(subtitle, |this, subtitle| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(subtitle),
+                    )
+                }),
         )
-        .child(
-            div()
-                .text_sm()
-                .text_color(p.muted_foreground)
-                .child(subtitle),
-        )
+        .when_some(trailing, |this, trailing| this.child(trailing))
 }
 
 fn provider_statuses(snapshot: &UiSnapshot, p: Palette) -> impl IntoElement {
@@ -1650,10 +2416,11 @@ fn panel(title: String, content: impl IntoElement, p: Palette) -> impl IntoEleme
         .flex_col()
         .min_w(px(0.0))
         .p_4()
-        .rounded_lg()
+        .rounded_xl()
         .bg(p.surface)
         .border_1()
         .border_color(p.border)
+        .when(!p.is_dark, |this| this.shadow_xs())
         .child(
             div()
                 .text_sm()
@@ -2215,14 +2982,22 @@ fn heatmap(view: &LLMeterView, p: Palette, cx: &mut Context<LLMeterView>) -> gpu
         let month_label = month
             .map(|month| t!("overview.heatmap_month", month = month).to_string())
             .unwrap_or_default();
+        let align_right = week >= HEATMAP_WEEKS - 1;
         month_grid = month_grid.child(
-            div().w(cell_size).h(px(18.0)).flex_shrink_0().child(
-                div()
-                    .whitespace_nowrap()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(month_label),
-            ),
+            div()
+                .w(cell_size)
+                .h(px(18.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .when(align_right, |this| this.justify_end())
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .text_color(p.muted_foreground)
+                        .child(month_label),
+                ),
         );
     }
 
@@ -2248,7 +3023,7 @@ fn heatmap(view: &LLMeterView, p: Palette, cx: &mut Context<LLMeterView>) -> gpu
                 .h(cell_size)
                 .flex()
                 .items_center()
-                .text_xs()
+                .text_size(px(11.0))
                 .text_color(p.muted_foreground)
                 .child(label),
         );
@@ -2281,17 +3056,28 @@ fn heatmap(view: &LLMeterView, p: Palette, cx: &mut Context<LLMeterView>) -> gpu
         .text_color(p.muted_foreground)
         .child(t!("overview.heatmap_less"));
     for color in legend_colors {
-        legend = legend.child(div().size(px(10.0)).rounded_sm().bg(color));
+        legend = legend.child(div().size(px(10.0)).rounded(px(3.0)).bg(color));
     }
     legend = legend.child(t!("overview.heatmap_more"));
 
-    div()
+    let streak = current_streak(&view.snapshot.heatmap_daily, today);
+    let active_total: u64 = view
+        .snapshot
+        .heatmap_daily
+        .iter()
+        .filter(|day| day.total_tokens > 0)
+        .map(|day| day.total_tokens)
+        .sum();
+    let active_count = view
+        .snapshot
+        .heatmap_daily
+        .iter()
+        .filter(|day| day.total_tokens > 0)
+        .count() as u64;
+    let active_avg = (active_count > 0).then(|| active_total / active_count);
+
+    surface_card(p)
         .w_full()
-        .p_4()
-        .rounded_xl()
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.border)
         .child(
             h_flex()
                 .w_full()
@@ -2311,8 +3097,37 @@ fn heatmap(view: &LLMeterView, p: Palette, cx: &mut Context<LLMeterView>) -> gpu
             v_flex()
                 .w_full()
                 .items_center()
-                .pt_3()
-                .child(v_flex().child(week_row).child(div().pt_2().child(grid))),
+                .pt_2()
+                .child(v_flex().child(week_row).child(div().pt_1p5().child(grid))),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .mt_3()
+                .pt_2p5()
+                .border_t_1()
+                .border_color(p.border.opacity(0.7))
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(6.0)).rounded_full().bg(if streak > 0 {
+                            p.link
+                        } else {
+                            p.muted_foreground.opacity(0.4)
+                        }))
+                        .child(t!("overview.streak_days", days = streak)),
+                )
+                .when_some(active_avg, |this, avg| {
+                    this.child(
+                        t!("overview.active_day_avg", value = format_tokens(avg)).to_string(),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -2538,9 +3353,9 @@ fn trend(buckets: &[TrendBucket], view: &LLMeterView, p: Palette) -> gpui::AnyEl
                 .min_h(px(2.0))
                 .rounded_t_md()
                 .bg(if active {
-                    p.link.opacity(0.82)
+                    p.link.opacity(0.86)
                 } else {
-                    p.muted
+                    p.border.opacity(0.4)
                 })
                 .hover(move |style| style.bg(if active { p.link } else { p.link.opacity(0.45) }))
                 .tooltip(move |_, cx| cx.new(|_| TrendTooltip(tooltip_text.clone())).into()),
@@ -2567,7 +3382,7 @@ fn trend(buckets: &[TrendBucket], view: &LLMeterView, p: Palette) -> gpui::AnyEl
             div()
                 .flex()
                 .justify_between()
-                .text_xs()
+                .text_size(px(11.0))
                 .text_color(p.muted_foreground)
                 .child(first.axis_label.clone())
                 .child(axis_right),
@@ -2653,9 +3468,9 @@ fn half_hour_trend(slots: &[HalfHourUsage], view: &LLMeterView, p: Palette) -> g
                 .min_h(px(2.0))
                 .rounded_t_sm()
                 .bg(if active {
-                    p.link.opacity(0.82)
+                    p.link.opacity(0.86)
                 } else {
-                    p.muted
+                    p.border.opacity(0.4)
                 })
                 .hover(move |style| style.bg(if active { p.link } else { p.link.opacity(0.45) }))
                 .tooltip(move |_, cx| cx.new(|_| TrendTooltip(tooltip_text.clone())).into()),
@@ -2671,7 +3486,7 @@ fn half_hour_trend(slots: &[HalfHourUsage], view: &LLMeterView, p: Palette) -> g
             div()
                 .flex()
                 .justify_between()
-                .text_xs()
+                .text_size(px(11.0))
                 .text_color(p.muted_foreground)
                 .child("00:00")
                 .child("06:00")
@@ -2922,9 +3737,9 @@ mod tests {
 
     use super::{
         DailyTrendGranularity, HALF_HOUR_SLOTS, HEATMAP_CELL, HEATMAP_GAP, HEATMAP_WEEKS,
-        aggregate_model_usage, build_daily_trend_series, cache_hit_rate, expand_half_hour_slots,
-        format_detail_percentage, half_hour_slot_label, heatmap_hit_index, provider_card_columns,
-        total_prompt_input, visible_model_usage,
+        aggregate_model_usage, build_daily_trend_series, cache_hit_rate, current_streak,
+        expand_half_hour_slots, format_detail_percentage, half_hour_slot_label, heatmap_hit_index,
+        period_cache_hit_rate, provider_card_columns, total_prompt_input, visible_model_usage,
     };
     use gpui::{Bounds, point, px, size};
     use llmeter_core::Provider;
@@ -2942,10 +3757,10 @@ mod tests {
     #[test]
     fn provider_card_columns_follow_container_breakpoints() {
         assert_eq!(provider_card_columns(0.0), 3);
-        assert_eq!(provider_card_columns(159.0), 1);
-        assert_eq!(provider_card_columns(332.0), 2);
-        assert_eq!(provider_card_columns(504.0), 3);
-        assert_eq!(provider_card_columns(676.0), 4);
+        assert_eq!(provider_card_columns(119.0), 1);
+        assert_eq!(provider_card_columns(250.0), 2);
+        assert_eq!(provider_card_columns(380.0), 3);
+        assert_eq!(provider_card_columns(510.0), 4);
         assert_eq!(provider_card_columns(1600.0), 4);
     }
 
@@ -3188,5 +4003,58 @@ mod tests {
         assert_eq!(long_series.buckets[1].axis_label, "2025-10");
         assert_eq!(long_series.buckets[1].total_tokens, 0);
         assert_eq!(long_series.buckets.last().unwrap().axis_label, "2026-11");
+    }
+
+    #[test]
+    fn current_streak_counts_consecutive_days_with_yesterday_grace() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let make = |days_ago: i64, tokens: u64| llmeter_storage::DailyUsage {
+            day: (today - Duration::days(days_ago))
+                .format("%Y-%m-%d")
+                .to_string(),
+            total_tokens: tokens,
+            estimated_cost_usd: None,
+        };
+        // Even if today has 0 tokens right after midnight, yesterday's streak stays intact.
+        let grace = vec![make(4, 100), make(2, 100), make(1, 200), make(0, 0)];
+        assert_eq!(current_streak(&grace, today), 2);
+
+        // Active today extends the streak.
+        let active_today = vec![make(2, 100), make(1, 200), make(0, 50)];
+        assert_eq!(current_streak(&active_today, today), 3);
+
+        // Neither today nor yesterday active resets streak to 0.
+        let broken = vec![make(3, 100), make(2, 200)];
+        assert_eq!(current_streak(&broken, today), 0);
+    }
+
+    #[test]
+    fn period_cache_hit_rate_combines_providers_accurately() {
+        let providers = vec![
+            llmeter_storage::ProviderUsage {
+                provider: Provider::Codex,
+                total_tokens: 1_000,
+                input_tokens: 800,
+                output_tokens: 200,
+                cached_input_tokens: 600,
+                cache_creation_input_tokens: 0,
+                estimated_cost_usd: None,
+                last_activity: None,
+            },
+            llmeter_storage::ProviderUsage {
+                provider: Provider::Pi,
+                total_tokens: 500,
+                input_tokens: 100,
+                output_tokens: 100,
+                cached_input_tokens: 300,
+                cache_creation_input_tokens: 0,
+                estimated_cost_usd: None,
+                last_activity: None,
+            },
+        ];
+        // Codex prompt input = 800, Pi prompt input = 100 + 300 = 400 -> total prompt = 1200, cached = 900 -> 75%
+        let rate = period_cache_hit_rate(&providers).expect("cache rate");
+        assert!((rate - 75.0).abs() < 0.01);
+        assert!(period_cache_hit_rate(&[]).is_none());
     }
 }

@@ -9,7 +9,7 @@ use rust_i18n::t;
 
 use crate::{
     app::LLMeterView,
-    views::{palette::Palette, provider_brand::provider_logo, title_bar::window_grip},
+    views::{dashboard::workspace_header, palette::Palette, provider_brand::provider_logo},
 };
 
 pub(crate) const LIMIT_PROVIDERS: [Provider; 8] = [
@@ -69,71 +69,50 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
 
     v_flex()
         .w_full()
-        .px_6()
-        .pb_6()
-        .gap_5()
-        .child(
-            h_flex()
-                .w_full()
-                .items_start()
-                .justify_between()
-                .gap_4()
-                .child(
-                    window_grip("page-heading")
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.foreground)
-                                .child(t!("limits.title")),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(p.muted_foreground)
-                                .child(t!("limits.subtitle")),
-                        ),
-                )
-                .child(
-                    Button::new("refresh-limits")
-                        .outline()
-                        .icon(IconName::RefreshCw)
-                        .loading(view.limits_refreshing)
-                        .label(refresh_label)
-                        .disabled(view.limits_refreshing)
-                        .on_click(cx.listener(|view, _, _, cx| view.refresh_limits(cx))),
-                ),
-        )
+        .child(workspace_header(
+            t!("limits.title").to_string(),
+            Some(t!("limits.subtitle").to_string()),
+            Some(
+                Button::new("refresh-limits")
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .loading(view.limits_refreshing)
+                    .label(refresh_label)
+                    .disabled(view.limits_refreshing)
+                    .on_click(cx.listener(|view, _, _, cx| view.refresh_limits(cx)))
+                    .into_any_element(),
+            ),
+            p,
+        ))
         .child(
             v_flex()
                 .w_full()
+                .px_6()
+                .py_5()
                 .gap_4()
                 .children(cards)
                 // While a refresh is running a blank list means "waiting",
                 // not "nothing found"; hold the hint until the check settles.
                 .when(all_hidden && !view.limits_refreshing, |this| {
                     this.child(empty_limits_card(p, cx))
-                }),
-        )
-        .child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .pt_1()
+                })
                 .child(
-                    Icon::new(IconName::Info)
-                        .size(px(13.0))
-                        .flex_shrink_0()
-                        .text_color(p.muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(t!("limits.privacy_note")),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            Icon::new(IconName::Info)
+                                .size(px(13.0))
+                                .flex_shrink_0()
+                                .text_color(p.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted_foreground)
+                                .child(t!("limits.privacy_note")),
+                        ),
                 ),
         )
 }
@@ -149,6 +128,7 @@ fn empty_limits_card(p: Palette, cx: &mut Context<LLMeterView>) -> impl IntoElem
         .border_1()
         .border_color(p.border)
         .bg(p.surface)
+        .when(!p.is_dark, |this| this.shadow_xs())
         .px_6()
         .py_10()
         .child(
@@ -272,6 +252,7 @@ fn provider_card(
         .border_1()
         .border_color(p.border)
         .bg(p.surface)
+        .when(!p.is_dark, |this| this.shadow_xs())
         .when(has_windows, |this| this.p_5())
         .when(!has_windows, |this| this.p_4())
         .child(
@@ -792,7 +773,7 @@ pub(crate) fn window_label(key: &str) -> String {
     }
 }
 
-fn format_percent(value: f64) -> String {
+pub(crate) fn format_percent(value: f64) -> String {
     if (value - value.round()).abs() < 0.05 {
         format!("{value:.0}%")
     } else {

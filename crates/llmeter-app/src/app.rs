@@ -218,7 +218,6 @@ pub struct LLMeterView {
     sessions_receiver: std::sync::mpsc::Receiver<SessionsUpdate>,
     star_receiver: std::sync::mpsc::Receiver<Option<u64>>,
     pub(crate) star_count: Option<u64>,
-    pub(crate) theme_menu_open: bool,
     pub(crate) limits: LimitsSnapshot,
     pub(crate) limits_refreshing: bool,
     pending_alert_toasts: Vec<LimitAlert>,
@@ -246,7 +245,7 @@ pub struct LLMeterView {
     pub(crate) overview_period: OverviewPeriod,
     pub(crate) overview_date_range: Entity<DatePickerState>,
     pub(crate) overview_provider: OverviewProviderFilter,
-    overview_custom_range: (NaiveDate, NaiveDate),
+    pub(crate) overview_custom_range: (NaiveDate, NaiveDate),
     pub(crate) overview_cards_width: f32,
     pub(crate) overview_models_scroll: ScrollHandle,
     snapshot_generation: u64,
@@ -427,7 +426,6 @@ impl LLMeterView {
             sessions_receiver,
             star_receiver,
             star_count: None,
-            theme_menu_open: false,
             limits,
             limits_refreshing: false,
             pending_alert_toasts: Vec::new(),
@@ -617,7 +615,6 @@ impl LLMeterView {
             self.active_page = page;
             self.session_project_open = false;
             self.session_provider_open = false;
-            self.theme_menu_open = false;
             self.limit_store.update(cx, |store, cx| {
                 store.set_page_visible(page == DashboardPage::Limits, cx)
             });
@@ -1770,7 +1767,7 @@ mod tests {
         cx.update(|_, cx| {
             assert!(cx.theme().is_dark());
             assert_eq!(cx.theme().theme_name().as_ref(), "LLMeter Dark");
-            assert_eq!(cx.theme().background, gpui::Hsla::from(gpui::rgb(0x141518)));
+            assert_eq!(cx.theme().background, gpui::Hsla::from(gpui::rgb(0x13141a)));
         });
         assert_eq!(
             database.get_setting("theme").unwrap().as_deref(),
@@ -1785,7 +1782,7 @@ mod tests {
         cx.update(|_, cx| {
             assert!(!cx.theme().is_dark());
             assert_eq!(cx.theme().theme_name().as_ref(), "LLMeter Light");
-            assert_eq!(cx.theme().background, gpui::Hsla::from(gpui::rgb(0xfafafb)));
+            assert_eq!(cx.theme().background, gpui::Hsla::from(gpui::rgb(0xf6f7fa)));
         });
         assert_eq!(
             database.get_setting("theme").unwrap().as_deref(),

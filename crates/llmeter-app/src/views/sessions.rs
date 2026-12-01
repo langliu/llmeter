@@ -30,7 +30,7 @@ use rust_i18n::t;
 
 use crate::{
     app::LLMeterView,
-    views::{palette::Palette, provider_brand::provider_logo, title_bar::window_grip},
+    views::{dashboard::workspace_header, palette::Palette, provider_brand::provider_logo},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -134,80 +134,66 @@ pub(crate) fn sessions_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
 
     v_flex()
         .size_full()
-        .px_6()
-        .pb_5()
+        .child(workspace_header(
+            t!("sessions.title").to_string(),
+            Some(t!("sessions.subtitle").to_string()),
+            Some(
+                Button::new("refresh-sessions")
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .label(format!("{visible_count} / {total_count}"))
+                    .tooltip(t!("sessions.refresh").to_string())
+                    .on_click(cx.listener(|view, _, _, cx| view.refresh_sessions(cx)))
+                    .into_any_element(),
+            ),
+            p,
+        ))
         .child(
-            h_flex()
-                .w_full()
-                .items_start()
-                .justify_between()
+            v_flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .px_6()
+                .pt_4()
+                .pb_4()
                 .child(
-                    window_grip("page-heading")
-                        .flex()
-                        .flex_col()
+                    h_flex()
+                        .w_full()
                         .gap_2()
+                        .flex_wrap()
+                        .items_center()
+                        .child(provider_filter(
+                            view.session_provider,
+                            &providers,
+                            provider_open,
+                            p,
+                            cx,
+                        ))
+                        .child(range_filter(view.session_range, cx))
+                        .child(project_filter(
+                            selected_project.as_deref(),
+                            &projects,
+                            project_open,
+                            p,
+                            cx,
+                        ))
                         .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.foreground)
-                                .child(t!("sessions.title")),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(p.muted_foreground)
-                                .child(t!("sessions.subtitle")),
+                            div().flex_1().min_w(px(180.0)).child(
+                                Input::new(&view.session_search).cleanable(true).prefix(
+                                    Icon::new(IconName::Search)
+                                        .text_color(p.muted_foreground)
+                                        .with_size(px(14.)),
+                                ),
+                            ),
                         ),
                 )
                 .child(
-                    Button::new("refresh-sessions")
-                        .outline()
-                        .icon(IconName::RefreshCw)
-                        .label(format!("{visible_count} / {total_count}"))
-                        .tooltip(t!("sessions.refresh").to_string())
-                        .on_click(cx.listener(|view, _, _, cx| view.refresh_sessions(cx))),
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .mt_3p5()
+                        .overflow_hidden()
+                        .child(rows),
                 ),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .pt_6()
-                .gap_2()
-                .flex_wrap()
-                .items_center()
-                .child(provider_filter(
-                    view.session_provider,
-                    &providers,
-                    provider_open,
-                    p,
-                    cx,
-                ))
-                .child(range_filter(view.session_range, cx))
-                .child(project_filter(
-                    selected_project.as_deref(),
-                    &projects,
-                    project_open,
-                    p,
-                    cx,
-                ))
-                .child(
-                    div().flex_1().min_w(px(180.0)).child(
-                        Input::new(&view.session_search).cleanable(true).prefix(
-                            Icon::new(IconName::Search)
-                                .text_color(p.muted_foreground)
-                                .with_size(px(14.)),
-                        ),
-                    ),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .mt_4()
-                .overflow_hidden()
-                .child(rows),
         )
 }
 
