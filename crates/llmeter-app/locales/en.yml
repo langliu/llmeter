@@ -60,6 +60,7 @@ overview:
   trend_peak_half_hour: "peak %{value} / 30m"
   trend_peak_week: "peak %{value} / wk"
   trend_peak_month: "peak %{value} / mo"
+  trend_tooltip: "%{label} · %{tokens} tokens"
   token_total: "TOKEN total"
   average: "Average"
   conversations: "Sessions"

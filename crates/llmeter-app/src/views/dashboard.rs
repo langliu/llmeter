@@ -2683,11 +2683,14 @@ fn half_hour_trend(slots: &[HalfHourUsage], view: &LLMeterView, p: Palette) -> g
 }
 
 fn half_hour_tooltip_text(slot: &HalfHourUsage, view: &LLMeterView) -> String {
-    let mut text = format!(
-        "{} · {} tokens",
-        half_hour_slot_label(slot.slot),
-        format_tokens(slot.total_tokens)
-    );
+    let label = half_hour_slot_label(slot.slot);
+    let tokens = format_tokens(slot.total_tokens);
+    let mut text = t!(
+        "overview.trend_tooltip",
+        label = label.as_str(),
+        tokens = tokens.as_str()
+    )
+    .to_string();
     if let Some(cost) = slot.estimated_cost_usd {
         text.push_str(&format!(" · {}", view.format_amount(cost)));
     }
@@ -2695,11 +2698,13 @@ fn half_hour_tooltip_text(slot: &HalfHourUsage, view: &LLMeterView) -> String {
 }
 
 fn trend_tooltip_text(bucket: &TrendBucket, view: &LLMeterView) -> String {
-    let mut text = format!(
-        "{} · {} tokens",
-        bucket.tooltip_label,
-        format_tokens(bucket.total_tokens)
-    );
+    let tokens = format_tokens(bucket.total_tokens);
+    let mut text = t!(
+        "overview.trend_tooltip",
+        label = bucket.tooltip_label.as_str(),
+        tokens = tokens.as_str()
+    )
+    .to_string();
     if let Some(cost) = bucket.estimated_cost_usd {
         text.push_str(&format!(" · {}", view.format_amount(cost)));
     }
