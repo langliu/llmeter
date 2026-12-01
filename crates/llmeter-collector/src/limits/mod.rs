@@ -41,7 +41,9 @@ const ANTIGRAVITY_QUOTA_SUMMARY_URLS: [&str; 2] = [
     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
 ];
 const ANTIGRAVITY_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const ANTIGRAVITY_USER_AGENT: &str = "antigravity/2.9.1";
+// Cloud Code gates the Gemini quota summary group (and Gemini 4 models) on the
+// `antigravity/hub/<version>` User-Agent with a recent desktop app version.
+const ANTIGRAVITY_MIN_VERSION: &str = "2.36.0";
 // The public installed-app OAuth client embedded in the Antigravity binary
 // (the same one the gemini-cli project publishes).
 const ANTIGRAVITY_OAUTH_CLIENT_ID: &str =
@@ -597,6 +599,62 @@ fn resolve_antigravity_access_token(
     Ok(next.access_token)
 }
 
+fn parse_version_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|segment| {
+            segment
+                .split(|ch: char| !ch.is_ascii_digit())
+                .next()
+                .filter(|digits| !digits.is_empty())
+        })
+        .unwrap_or("0")
+        .parse::<u64>()
+        .ok()?;
+    Some((major, minor, patch))
+}
+
+fn parse_plist_short_version(plist: &str) -> Option<String> {
+    let key_idx = plist.find("<key>CFBundleShortVersionString</key>")?;
+    let after_key = &plist[key_idx..];
+    let start = after_key.find("<string>")? + "<string>".len();
+    let rest = &after_key[start..];
+    let end = rest.find("</string>")?;
+    let version = rest[..end].trim();
+    parse_version_triple(version)?;
+    Some(version.to_string())
+}
+
+fn antigravity_user_agent(home: &Path) -> String {
+    let candidates = [
+        home.join("Applications")
+            .join("Antigravity.app")
+            .join("Contents")
+            .join("Info.plist"),
+        PathBuf::from("/Applications/Antigravity.app/Contents/Info.plist"),
+    ];
+    let mut best_version = ANTIGRAVITY_MIN_VERSION.to_string();
+    let mut best_triple = parse_version_triple(&best_version).unwrap_or((2, 36, 0));
+    for path in candidates {
+        let Ok(plist) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Some(version) = parse_plist_short_version(&plist) else {
+            continue;
+        };
+        if let Some(triple) = parse_version_triple(&version)
+            && triple > best_triple
+        {
+            best_triple = triple;
+            best_version = version;
+        }
+    }
+    format!("antigravity/hub/{best_version}")
+}
+
 fn fetch_antigravity(home: &Path, http: &dyn LimitHttpClient) -> ProviderFetch {
     let Some(creds) = load_antigravity_credentials(home) else {
         return ProviderFetch::NotConfigured;
@@ -605,13 +663,14 @@ fn fetch_antigravity(home: &Path, http: &dyn LimitHttpClient) -> ProviderFetch {
         Ok(access_token) => access_token,
         Err(error) => return ProviderFetch::Failed(error),
     };
+    let user_agent = antigravity_user_agent(home);
     let call = |access_token: &str| -> Result<Value, HttpFailure> {
         let authorization = format!("Bearer {access_token}");
         let headers = [
             ("Authorization", authorization.as_str()),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
-            ("User-Agent", ANTIGRAVITY_USER_AGENT),
+            ("User-Agent", user_agent.as_str()),
         ];
         let mut last = None;
         for url in ANTIGRAVITY_QUOTA_SUMMARY_URLS {
@@ -2777,6 +2836,36 @@ mod tests {
         assert_eq!(creds.access_token, "flat-token");
         assert_eq!(creds.refresh_token, None);
         assert_eq!(creds.expires_at, None);
+    }
+
+    #[test]
+    fn antigravity_user_agent_uses_hub_format_and_respects_newer_app_version() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleShortVersionString</key>
+  <string>2.42.1</string>
+</dict></plist>"#;
+        assert_eq!(parse_plist_short_version(plist).as_deref(), Some("2.42.1"));
+
+        let home = std::env::temp_dir().join(format!("llmeter-agy-ua-{}", uuid::Uuid::new_v4()));
+        let contents = home
+            .join("Applications")
+            .join("Antigravity.app")
+            .join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+        assert_eq!(antigravity_user_agent(&home), "antigravity/hub/2.42.1");
+
+        // An older app bundle must not downgrade below ANTIGRAVITY_MIN_VERSION.
+        let older_plist = plist.replace("2.42.1", "2.9.1");
+        std::fs::write(contents.join("Info.plist"), older_plist).unwrap();
+        assert!(antigravity_user_agent(&home).starts_with("antigravity/hub/"));
+        assert!(
+            parse_version_triple(
+                antigravity_user_agent(&home).trim_start_matches("antigravity/hub/")
+            ) >= parse_version_triple(ANTIGRAVITY_MIN_VERSION)
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
