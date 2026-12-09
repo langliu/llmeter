@@ -576,16 +576,14 @@ fn unexpired_reset_cards(limits: &ProviderLimits, now: DateTime<Utc>) -> Vec<Res
 /// a muted subheading with a count pill plus a 2-column grid of compact cards
 /// showing remaining validity and absolute expiry time.
 fn reset_block(cards: &[ResetCredit], p: Palette, now: DateTime<Utc>) -> AnyElement {
-    let mut grid = v_flex().w_full().gap(px(8.0));
-    for (pair_index, pair) in cards.chunks(2).enumerate() {
-        let mut row = h_flex().w_full().gap(px(10.0));
-        for (offset, card) in pair.iter().enumerate() {
-            row = row.child(reset_card_tile(pair_index * 2 + offset, card, p, now));
-        }
-        if pair.len() == 1 && cards.len() > 1 {
-            row = row.child(div().flex_1().min_w(px(0.0)));
-        }
-        grid = grid.child(row);
+    let mut grid = div()
+        .w_full()
+        .grid()
+        .grid_cols(2)
+        .gap_y(px(8.0))
+        .gap_x(px(10.0));
+    for (index, card) in cards.iter().enumerate() {
+        grid = grid.child(reset_card_tile(index, card, p, now));
     }
 
     v_flex()
@@ -641,8 +639,6 @@ fn reset_card_tile(index: usize, card: &ResetCredit, p: Palette, now: DateTime<U
     };
 
     v_flex()
-        .flex_1()
-        .min_w(px(0.0))
         .rounded_lg()
         .border_1()
         .border_color(p.border.opacity(0.6))

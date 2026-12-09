@@ -1419,16 +1419,9 @@ fn limit_row(window: &LimitWindow, p: Palette, now: DateTime<Utc>) -> gpui::AnyE
 }
 
 fn reset_cards_section(cards: &[PreparedResetCard], p: Palette) -> gpui::AnyElement {
-    let mut grid = v_flex().w_full().gap(px(6.0));
-    for (pair_index, pair) in cards.chunks(2).enumerate() {
-        let mut row = h_flex().w_full().gap(px(6.0));
-        for (offset, card) in pair.iter().enumerate() {
-            row = row.child(reset_card_chip(pair_index * 2 + offset, card, p));
-        }
-        if pair.len() == 1 && cards.len() > 1 {
-            row = row.child(div().flex_1().min_w(px(0.0)));
-        }
-        grid = grid.child(row);
+    let mut grid = div().w_full().grid().grid_cols(2).gap(px(6.0));
+    for (index, card) in cards.iter().enumerate() {
+        grid = grid.child(reset_card_chip(index, card, p));
     }
 
     v_flex()
@@ -1469,8 +1462,6 @@ fn reset_card_chip(index: usize, card: &PreparedResetCard, p: Palette) -> gpui::
     let expires = card.expires_label.clone();
     let ratio = card.ratio;
     v_flex()
-        .flex_1()
-        .min_w(px(0.0))
         .px(px(10.0))
         .py(px(6.0))
         .rounded_lg()
