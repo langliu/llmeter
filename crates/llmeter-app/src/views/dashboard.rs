@@ -158,7 +158,9 @@ fn providers_page(view: &LLMeterView, snapshot: &UiSnapshot, p: Palette) -> gpui
 
     // Models whose every event recorded zero tokens carry no signal in this
     // ranking; showing them only pads the list below the models actually used.
-    let models_with_usage: Vec<&ModelUsage> = visible_model_usage(&snapshot.models).collect();
+    // Merge the same model across different agents (case-insensitively) into a
+    // single row so multi-agent usage is ranked by combined tokens.
+    let models_with_usage = aggregate_model_usage(&snapshot.models);
     let mut model_rows = div().flex().flex_col().gap_2();
     for model in &models_with_usage {
         model_rows = model_rows.child(model_row(model, view, p));
@@ -1728,30 +1730,82 @@ fn share_card(
 #[derive(Clone, Debug, PartialEq)]
 struct DetailModelUsage {
     model: String,
+    providers: Vec<Provider>,
     total_tokens: u64,
     estimated_cost_usd: Option<f64>,
 }
 
+fn model_merge_key(model: &str) -> String {
+    model.trim().to_ascii_lowercase()
+}
+
 fn aggregate_model_usage(models: &[ModelUsage]) -> Vec<DetailModelUsage> {
-    let mut aggregated = HashMap::<String, DetailModelUsage>::new();
+    struct Bucket {
+        model: String,
+        primary_tokens: u64,
+        provider_tokens: HashMap<Provider, u64>,
+        total_tokens: u64,
+        estimated_cost_usd: Option<f64>,
+    }
+
+    let mut aggregated = HashMap::<String, Bucket>::new();
     for model in visible_model_usage(models) {
-        let entry = aggregated
-            .entry(model.model.clone())
-            .or_insert_with(|| DetailModelUsage {
-                model: model.model.clone(),
-                total_tokens: 0,
-                estimated_cost_usd: None,
-            });
+        let trimmed = model.model.trim();
+        let key = model_merge_key(trimmed);
+        let entry = aggregated.entry(key).or_insert_with(|| Bucket {
+            model: trimmed.to_string(),
+            primary_tokens: model.total_tokens,
+            provider_tokens: HashMap::new(),
+            total_tokens: 0,
+            estimated_cost_usd: None,
+        });
+        let candidate_has_upper = trimmed.chars().any(|ch| ch.is_ascii_uppercase());
+        let current_has_upper = entry.model.chars().any(|ch| ch.is_ascii_uppercase());
+        let prefer_candidate = model.total_tokens > entry.primary_tokens
+            || (model.total_tokens == entry.primary_tokens
+                && ((!candidate_has_upper && current_has_upper)
+                    || (candidate_has_upper == current_has_upper
+                        && trimmed < entry.model.as_str())));
+        if prefer_candidate {
+            entry.model = trimmed.to_string();
+            entry.primary_tokens = model.total_tokens;
+        }
+        let provider_entry = entry.provider_tokens.entry(model.provider).or_insert(0);
+        *provider_entry = provider_entry.saturating_add(model.total_tokens);
         entry.total_tokens = entry.total_tokens.saturating_add(model.total_tokens);
         if let Some(cost) = model.estimated_cost_usd {
             entry.estimated_cost_usd = Some(entry.estimated_cost_usd.unwrap_or_default() + cost);
         }
     }
-    let mut models = aggregated.into_values().collect::<Vec<_>>();
+    let mut models = aggregated
+        .into_values()
+        .map(|bucket| {
+            let mut providers = bucket.provider_tokens.into_iter().collect::<Vec<_>>();
+            providers.sort_by(
+                |(left_provider, left_tokens), (right_provider, right_tokens)| {
+                    right_tokens.cmp(left_tokens).then_with(|| {
+                        left_provider
+                            .display_name()
+                            .cmp(right_provider.display_name())
+                    })
+                },
+            );
+            DetailModelUsage {
+                model: bucket.model,
+                providers: providers
+                    .into_iter()
+                    .map(|(provider, _)| provider)
+                    .collect(),
+                total_tokens: bucket.total_tokens,
+                estimated_cost_usd: bucket.estimated_cost_usd,
+            }
+        })
+        .collect::<Vec<_>>();
     models.sort_by(|left, right| {
         right
             .total_tokens
             .cmp(&left.total_tokens)
+            .then_with(|| model_merge_key(&left.model).cmp(&model_merge_key(&right.model)))
             .then_with(|| left.model.cmp(&right.model))
     });
     models
@@ -1825,6 +1879,7 @@ fn provider_model_detail(
         .filter(|model| model.provider == provider.provider)
         .map(|model| DetailModelUsage {
             model: model.model.clone(),
+            providers: vec![model.provider],
             total_tokens: model.total_tokens,
             estimated_cost_usd: model.estimated_cost_usd,
         })
@@ -2546,7 +2601,27 @@ fn visible_model_usage(models: &[ModelUsage]) -> impl Iterator<Item = &ModelUsag
     models.iter().filter(|model| model.total_tokens > 0)
 }
 
-fn model_row(model: &ModelUsage, view: &LLMeterView, p: Palette) -> impl IntoElement {
+fn model_row(model: &DetailModelUsage, view: &LLMeterView, p: Palette) -> impl IntoElement {
+    let icon = match model.providers.as_slice() {
+        [provider] => provider_logo(*provider, 24.0),
+        _ => div()
+            .size(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .rounded_md()
+            .bg(p.muted)
+            .child(all_models_icon(18.0, p.muted_foreground))
+            .into_any_element(),
+    };
+    let providers_label = model
+        .providers
+        .iter()
+        .map(|provider| provider.display_name())
+        .collect::<Vec<_>>()
+        .join(" · ");
+
     div()
         .flex()
         .items_center()
@@ -2558,13 +2633,15 @@ fn model_row(model: &ModelUsage, view: &LLMeterView, p: Palette) -> impl IntoEle
         .child(
             div()
                 .flex()
+                .flex_1()
                 .min_w(px(0.0))
                 .items_center()
                 .gap_3()
-                .child(provider_logo(model.provider, 24.0))
+                .child(icon)
                 .child(
                     div()
                         .flex()
+                        .flex_1()
                         .min_w(px(0.0))
                         .flex_col()
                         .gap_1()
@@ -2578,9 +2655,10 @@ fn model_row(model: &ModelUsage, view: &LLMeterView, p: Palette) -> impl IntoEle
                         )
                         .child(
                             div()
+                                .truncate()
                                 .text_xs()
                                 .text_color(p.muted_foreground)
-                                .child(model.provider.display_name()),
+                                .child(providers_label),
                         ),
                 ),
         )
@@ -3868,11 +3946,47 @@ mod tests {
         let aggregated = aggregate_model_usage(&models);
         assert_eq!(aggregated.len(), 2);
         assert_eq!(aggregated[0].model, "larger-model");
+        assert_eq!(aggregated[0].providers, vec![Provider::Grok]);
         assert_eq!(aggregated[0].total_tokens, 200);
         assert_eq!(aggregated[0].estimated_cost_usd, None);
         assert_eq!(aggregated[1].model, "shared-model");
+        assert_eq!(aggregated[1].providers, vec![Provider::Codex, Provider::Pi]);
         assert_eq!(aggregated[1].total_tokens, 150);
         assert_eq!(aggregated[1].estimated_cost_usd, Some(0.5));
+    }
+
+    #[test]
+    fn aggregate_model_usage_merges_case_insensitively_and_orders_providers() {
+        let models = vec![
+            ModelUsage {
+                provider: Provider::ZCode,
+                model: "GLM-5.3-Flash".into(),
+                total_tokens: 108_130_000,
+                estimated_cost_usd: Some(3.3),
+            },
+            ModelUsage {
+                provider: Provider::Pi,
+                model: "glm-5.3-flash".into(),
+                total_tokens: 445_320_000,
+                estimated_cost_usd: Some(14.0),
+            },
+            ModelUsage {
+                provider: Provider::OpenCode,
+                model: "glm-5.3-flash".into(),
+                total_tokens: 39_020_000,
+                estimated_cost_usd: None,
+            },
+        ];
+
+        let aggregated = aggregate_model_usage(&models);
+        assert_eq!(aggregated.len(), 1);
+        assert_eq!(aggregated[0].model, "glm-5.3-flash");
+        assert_eq!(
+            aggregated[0].providers,
+            vec![Provider::Pi, Provider::ZCode, Provider::OpenCode]
+        );
+        assert_eq!(aggregated[0].total_tokens, 592_470_000);
+        assert!((aggregated[0].estimated_cost_usd.unwrap() - 17.3).abs() < 1e-9);
     }
 
     #[test]
