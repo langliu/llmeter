@@ -7,11 +7,15 @@ use std::{
 use chrono::{DateTime, Utc};
 use llmeter_core::{FileCursor, Provider, TokenCounts, UsageEvent};
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, params, params_from_iter, types::Value,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
+    types::Value,
 };
 use thiserror::Error;
 
-use crate::migrations;
+use crate::{
+    migrations,
+    usage_repository::{HourCache, hour_start},
+};
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -31,6 +35,7 @@ pub enum StorageError {
 pub struct Database {
     connection: Arc<Mutex<Connection>>,
     readers: ReadPool,
+    pub(crate) usage_hours: Arc<Mutex<HourCache>>,
     path: PathBuf,
 }
 
@@ -112,6 +117,7 @@ impl Database {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             readers: ReadPool::Pooled(Arc::new(ReadConnections { slots })),
+            usage_hours: Default::default(),
             path,
         })
     }
@@ -123,6 +129,7 @@ impl Database {
         let connection = Arc::new(Mutex::new(connection));
         Ok(Self {
             readers: ReadPool::Shared(connection.clone()),
+            usage_hours: Default::default(),
             connection,
             path: PathBuf::from(":memory:"),
         })
@@ -177,6 +184,7 @@ impl Database {
         )?;
         let created_at = chrono::Utc::now().timestamp();
         let mut summary = InsertSummary::default();
+        let mut hours = HashSet::new();
         for event in events {
             let inserted = statement.execute(params![
                 event.id,
@@ -208,9 +216,11 @@ impl Database {
             if inserted > 0 {
                 summary.inserted += inserted;
                 summary.tokens_added = summary.tokens_added.saturating_add(event.total_tokens);
+                hours.insert(hour_start(event.timestamp.timestamp()));
             }
         }
         drop(statement);
+        touch_usage_hours(&transaction, hours)?;
         transaction.commit()?;
         Ok(summary)
     }
@@ -527,8 +537,18 @@ impl Database {
     }
 
     pub fn clear_usage_and_cursors(&self) -> Result<(), StorageError> {
-        let connection = self.lock()?;
-        connection.execute_batch("DELETE FROM usage_events; DELETE FROM file_cursors;")?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        // Truncate instead of rebuilding revisions for rows about to disappear.
+        // The DDL is transactional: other writers never see a missing trigger.
+        transaction.execute_batch(
+            "DROP TRIGGER usage_hour_delete;
+             DELETE FROM usage_events;
+             DELETE FROM usage_hours;
+             DELETE FROM file_cursors;",
+        )?;
+        migrations::create_usage_hour_triggers(&transaction)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -597,13 +617,35 @@ impl Database {
             return Ok(0);
         }
         let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // For a large catalog refresh, invalidate all hours once rather than
+        // firing the update trigger on almost every turn. Keep small edits local.
+        let bulk = updates.len() >= 512
+            && updates.len() as i64
+                > transaction.query_row("SELECT COUNT(*) / 2 FROM usage_events", [], |r| {
+                    r.get::<_, i64>(0)
+                })?;
+        if bulk {
+            transaction.execute("DROP TRIGGER usage_hour_update", [])?;
+        }
+        let mut changed = false;
         {
-            let mut statement = transaction
-                .prepare_cached("UPDATE usage_events SET estimated_cost_usd = ?2 WHERE id = ?1")?;
+            let mut statement = transaction.prepare_cached(
+                "UPDATE usage_events SET estimated_cost_usd = ?2
+                 WHERE id = ?1 AND estimated_cost_usd IS NOT ?2",
+            )?;
             for (id, cost) in updates {
-                statement.execute(params![id, cost])?;
+                changed |= statement.execute(params![id, cost])? != 0;
             }
+        }
+        if bulk {
+            if changed {
+                transaction.execute(
+                    "INSERT OR REPLACE INTO usage_hours(start) SELECT start FROM usage_hours",
+                    [],
+                )?;
+            }
+            migrations::create_usage_hour_triggers(&transaction)?;
         }
         transaction.commit()?;
         Ok(updates.len())
@@ -764,6 +806,20 @@ fn cursor_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileCursor> {
     })
 }
 
+// Invalidate once per affected hour, not once for each turn of a long log.
+// UPDATE/DELETE triggers also handle the previous timestamps of existing rows.
+fn touch_usage_hours(
+    transaction: &Transaction<'_>,
+    hours: HashSet<i64>,
+) -> Result<(), StorageError> {
+    let mut statement =
+        transaction.prepare_cached("INSERT OR REPLACE INTO usage_hours(start) VALUES (?1)")?;
+    for hour in hours {
+        statement.execute([hour])?;
+    }
+    Ok(())
+}
+
 fn upsert_usage_events(
     transaction: &Transaction<'_>,
     events: &[UsageEvent],
@@ -794,12 +850,24 @@ fn upsert_usage_events(
             estimated_cost_usd = excluded.estimated_cost_usd,
             source_file = excluded.source_file,
             source_event_id = excluded.source_event_id,
-            snapshot_scope = excluded.snapshot_scope",
+            snapshot_scope = excluded.snapshot_scope
+        WHERE (id, provider, model, session_id, project_path, project_name, timestamp,
+               input_tokens, cached_input_tokens, cache_creation_input_tokens,
+               output_tokens, reasoning_tokens, total_tokens, reported_cost_usd,
+               estimated_cost_usd, source_file, source_event_id, snapshot_scope)
+          IS NOT (excluded.id, excluded.provider, excluded.model, excluded.session_id,
+                  excluded.project_path, excluded.project_name, excluded.timestamp,
+                  excluded.input_tokens, excluded.cached_input_tokens,
+                  excluded.cache_creation_input_tokens, excluded.output_tokens,
+                  excluded.reasoning_tokens, excluded.total_tokens, excluded.reported_cost_usd,
+                  excluded.estimated_cost_usd, excluded.source_file, excluded.source_event_id,
+                  excluded.snapshot_scope)",
     )?;
     let mut rekey = transaction
         .prepare_cached("UPDATE usage_events SET id = ?1, snapshot_scope = ?2 WHERE id = ?3")?;
     let created_at = chrono::Utc::now().timestamp();
     let mut summary = UpsertSummary::default();
+    let mut hours = HashSet::new();
     for event in events {
         let existing_id = existing.get(event).map(|(id, _)| id);
         // Rekey NULL-scope official IDs so the scoped unique index updates in place.
@@ -808,7 +876,7 @@ fn upsert_usage_events(
         {
             rekey.execute(params![event.id, event.snapshot_scope, existing_id])?;
         }
-        statement.execute(params![
+        let changed = statement.execute(params![
             event.id,
             event.provider.as_str(),
             event.model,
@@ -835,6 +903,11 @@ fn upsert_usage_events(
             event.snapshot_scope,
             created_at,
         ])?;
+        // A replay is a logical update for the sync summary, but needn't
+        // rewrite the row or invalidate the hour when its values match.
+        if changed > 0 {
+            hours.insert(hour_start(event.timestamp.timestamp()));
+        }
         if existing_id.is_some() {
             summary.updated += 1;
         } else {
@@ -842,6 +915,7 @@ fn upsert_usage_events(
             summary.tokens_added = summary.tokens_added.saturating_add(event.total_tokens);
         }
     }
+    touch_usage_hours(transaction, hours)?;
     Ok(summary)
 }
 
@@ -940,12 +1014,16 @@ mod tests {
             let mut last_count = 0_u64;
             for _ in 0..50 {
                 let repository = UsageRepository::new(reader_db.clone());
-                let snapshot = repository
-                    .get_overview(
+                let (snapshot, days, _, _) = repository
+                    .load_overview_range(
                         chrono::DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
                         Utc::now() + chrono::Duration::days(1),
                     )
                     .unwrap();
+                assert_eq!(
+                    snapshot.total_tokens,
+                    days.iter().map(|d| d.total_tokens).sum::<u64>()
+                );
                 // Each committed batch is fully visible or not at all, and the
                 // monotonic count proves readers never observe torn state.
                 assert!(snapshot.event_count >= last_count);
@@ -957,6 +1035,40 @@ mod tests {
         writer.join().unwrap();
         reader.join().unwrap();
         assert_eq!(overview(&database).event_count, 500);
+        let range = || {
+            UsageRepository::new(database.clone())
+                .load_overview_range(DateTime::UNIX_EPOCH, Utc::now() + chrono::Duration::days(1))
+                .unwrap()
+                .0
+        };
+        assert_eq!(range().event_count, 500);
+        let other = Database::open(database.path()).unwrap();
+        other
+            .insert_usage_events(&[event("extra", None, 20)])
+            .unwrap();
+        assert_eq!(range().event_count, 501);
+        // The second writer can also reprice or delete via SQL. Both
+        // changes must invalidate the first connection's cached totals.
+        other
+            .update_estimated_costs(&[("extra".into(), Some(0.5))])
+            .unwrap();
+        let cost = range().estimated_cost_usd.unwrap();
+        {
+            let writer = other.lock().unwrap();
+            writer
+                .execute(
+                    "UPDATE usage_events SET estimated_cost_usd = 1.5 WHERE id = 'extra'",
+                    [],
+                )
+                .unwrap();
+            assert!((range().estimated_cost_usd.unwrap() - cost - 1.).abs() < 1e-8);
+            writer
+                .execute("DELETE FROM usage_events WHERE id = 'extra'", [])
+                .unwrap();
+            assert_eq!(range().event_count, 500);
+        }
+        other.clear_usage_and_cursors().unwrap();
+        assert_eq!(range(), crate::Overview::default());
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -979,6 +1091,67 @@ mod tests {
             .unwrap();
         assert_eq!(overview.total_tokens, 100);
         assert_eq!(overview.event_count, 1);
+    }
+
+    #[test]
+    fn replay_only_invalidates_hours_with_real_changes() {
+        let db = Database::open_in_memory().unwrap();
+        let revisions = || {
+            db.lock()
+                .unwrap()
+                .prepare("SELECT revision FROM usage_hours ORDER BY start")
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let mut first = event("one", Some("official-1"), 10);
+        first.timestamp = DateTime::UNIX_EPOCH;
+        let mut second = event("two", Some("official-2"), 20);
+        second.timestamp = first.timestamp + chrono::Duration::hours(1);
+        let mut events = vec![first, second];
+        db.upsert_usage_events_with_summary(&events).unwrap();
+        let before = revisions();
+        let mut third = event("three", None, 30);
+        third.timestamp = events[1].timestamp;
+        events.push(third);
+        let summary = db.upsert_usage_events_with_summary(&events).unwrap();
+        assert_eq!(
+            summary,
+            UpsertSummary {
+                inserted: 1,
+                updated: 2,
+                tokens_added: 30
+            }
+        );
+        let after = revisions();
+        assert_eq!(after[0], before[0], "unchanged history was rewritten");
+        assert_ne!(after[1], before[1]);
+
+        // No token change, but NULL transitions, IDs and costs still matter.
+        let repo = UsageRepository::new(db.clone());
+        let range = || {
+            repo.load_overview_range(
+                DateTime::UNIX_EPOCH,
+                DateTime::UNIX_EPOCH + chrono::Duration::hours(1),
+            )
+            .unwrap()
+        };
+        assert_eq!(range().0.estimated_cost_usd, Some(0.1));
+        events[0].model = None;
+        events[0].reported_cost_usd = Some(0.5);
+        db.upsert_usage_events_with_summary(&events).unwrap();
+        assert_eq!(range().0.estimated_cost_usd, Some(0.5));
+        assert_eq!(range().3[0].model, "Unknown");
+        assert_eq!(revisions()[1], after[1]);
+        events[0].source_event_id = Some("new-source".into());
+        db.upsert_usage_events_with_summary(&events).unwrap();
+        assert_eq!(
+            db.insert_usage_events(&[event("alias", Some("new-source"), 10)])
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1008,6 +1181,99 @@ mod tests {
             .unwrap();
         assert_eq!(overview.event_count, 1);
         assert_eq!(overview.total_tokens, 120);
+    }
+
+    #[test]
+    fn bulk_repricing_restores_invalidation_on_rollback_and_commit() {
+        let db = Database::open_in_memory().unwrap();
+        let events = (0..512)
+            .map(|n| {
+                let mut turn = event(&n.to_string(), None, 10);
+                turn.estimated_cost_usd = None;
+                turn
+            })
+            .collect::<Vec<_>>();
+        db.insert_usage_events(&events).unwrap();
+        let repo = UsageRepository::new(db.clone());
+        let cached_cost = || {
+            repo.load_overview_range(DateTime::UNIX_EPOCH, Utc::now() + chrono::Duration::days(1))
+                .unwrap()
+                .0
+                .estimated_cost_usd
+        };
+        assert_eq!(cached_cost(), None);
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_price BEFORE UPDATE ON usage_events
+             WHEN NEW.estimated_cost_usd < 0
+             BEGIN SELECT RAISE(ABORT, 'negative test price'); END;",
+            )
+            .unwrap();
+        let mut prices = events
+            .into_iter()
+            .map(|e| (e.id, Some(0.25)))
+            .collect::<Vec<_>>();
+        prices[256].1 = Some(-1.0);
+        let err = db.update_estimated_costs(&prices).unwrap_err();
+        assert!(err.to_string().contains("negative test price"));
+        assert_eq!(overview(&db).estimated_cost_usd, None, "no partial write");
+        db.update_estimated_costs(&[("0".into(), Some(0.5))])
+            .unwrap();
+        assert_eq!(cached_cost(), Some(0.5));
+
+        prices[256].1 = Some(0.25);
+        db.update_estimated_costs(&prices).unwrap();
+        assert_eq!(cached_cost(), Some(128.0));
+        db.update_estimated_costs(&[("0".into(), Some(0.5))])
+            .unwrap();
+        assert_eq!(cached_cost(), Some(128.25));
+    }
+
+    #[test]
+    fn batch_edits_refresh_shared_hours_and_remove_empty_ones() {
+        let db = Database::open_in_memory().unwrap();
+        let repo = UsageRepository::new(db.clone());
+        let totals = || {
+            repo.load_overview_range(
+                DateTime::UNIX_EPOCH,
+                DateTime::UNIX_EPOCH + chrono::Duration::days(1),
+            )
+            .unwrap()
+            .0
+        };
+        let mut one = event("one", None, 10);
+        one.timestamp = DateTime::UNIX_EPOCH;
+        let mut two = event("two", None, 20);
+        two.timestamp = DateTime::UNIX_EPOCH;
+        two.provider = Provider::Claude;
+        let mut three = event("three", None, 30);
+        three.timestamp = DateTime::UNIX_EPOCH + chrono::Duration::hours(1);
+        db.insert_usage_events(&[one, two, three]).unwrap();
+        assert_eq!(totals().total_tokens, 60);
+        db.update_estimated_costs(&[
+            ("one".into(), Some(0.5)),
+            ("two".into(), None),
+            ("three".into(), Some(0.25)),
+        ])
+        .unwrap();
+        assert_eq!(totals().estimated_cost_usd, Some(0.75));
+        db.clear_usage_and_cursors_for_providers(&[Provider::Codex])
+            .unwrap();
+        assert_eq!(totals().total_tokens, 20);
+        assert_eq!(totals().estimated_cost_usd, None);
+        assert_eq!(
+            db.delete_usage_for_source(Path::new("/tmp/session.jsonl"), Provider::Claude)
+                .unwrap(),
+            1
+        );
+        assert_eq!(totals().event_count, 0);
+        let remaining: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM usage_hours", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 
     #[test]
@@ -1418,6 +1684,269 @@ mod tests {
         assert_eq!(skipped.session_count, 0);
         assert!(skipped.sessions.is_empty());
         assert_eq!(skipped.today.total_tokens, loaded.today.total_tokens);
+    }
+
+    #[test]
+    fn dashboard_tracks_moving_windows_and_usage_edits() {
+        use chrono::Duration;
+        let db = Database::open_in_memory().unwrap();
+        let end = chrono::DateTime::from_timestamp(1_798_632_000, 0).unwrap();
+        let query = DashboardQuery {
+            today_start: end - Duration::hours(12),
+            seven_start: end - Duration::days(7),
+            thirty_start: end - Duration::days(30),
+            heatmap_start: end - Duration::days(147),
+            overview_start: end - Duration::days(1),
+            overview_end: end,
+            now_end: end,
+            session_load: SessionLoad::Count,
+        };
+        let mut events = Vec::new();
+        for (i, day) in [40, 30, 7, 1, 0].into_iter().enumerate() {
+            for second in [-15, 0, 15, 30] {
+                let id = format!("{i}-{second}");
+                let mut e = event(&id, Some(&id), 30 + i as u64);
+                e.timestamp = end - Duration::days(day) + Duration::seconds(second);
+                e.session_id = Some(format!("s{}", i % 2));
+                e.model = (i != 2).then(|| format!("m{i}"));
+                e.estimated_cost_usd = (i != 2).then_some(0.25);
+                e.reported_cost_usd = (second == 0).then_some(0.5);
+                e.reasoning_tokens = 1;
+                e.cached_input_tokens = 2;
+                e.cache_creation_input_tokens = 3;
+                e.output_tokens = 4;
+                events.push(e);
+            }
+        }
+        db.insert_usage_events(&events).unwrap();
+        let check = |q: DashboardQuery| {
+            // The app constructs a new repository for every refresh.
+            let repo = UsageRepository::new(db.clone());
+            let d = repo.load_dashboard(q).unwrap();
+            let overview = |start| repo.get_overview(start, q.now_end).unwrap();
+            assert_eq!(d.today, overview(q.today_start));
+            assert_eq!(d.seven_days, overview(q.seven_start));
+            assert_eq!(d.thirty_days, overview(q.thirty_start));
+            let (start, stop) = (q.overview_start, q.overview_end);
+            assert_eq!(
+                d.overview,
+                repo.get_overview(start, stop.min(q.now_end)).unwrap()
+            );
+            assert_eq!(d.overview_daily, repo.get_daily_usage(start, stop).unwrap());
+            assert_eq!(
+                d.overview_providers,
+                repo.get_provider_usage(start, stop).unwrap()
+            );
+            assert_eq!(
+                d.overview_models,
+                repo.get_model_usage(start, stop).unwrap()
+            );
+            assert_eq!(
+                d.providers,
+                repo.get_provider_usage(q.thirty_start, q.now_end).unwrap()
+            );
+            assert_eq!(
+                d.models,
+                repo.get_model_usage(q.thirty_start, q.now_end).unwrap()
+            );
+            assert_eq!(
+                d.projects,
+                repo.get_project_usage(q.thirty_start, q.now_end).unwrap()
+            );
+            assert_eq!(
+                d.heatmap_daily,
+                repo.get_daily_usage(q.heatmap_start, q.now_end).unwrap()
+            );
+            assert_eq!(
+                d.heatmap_models,
+                repo.get_daily_model_usage(q.heatmap_start, q.now_end)
+                    .unwrap()
+            );
+            assert_eq!(d.session_count, repo.get_sessions().unwrap().len() as u64);
+            assert_eq!(
+                repo.load_overview_range(start, stop).unwrap(),
+                (
+                    repo.get_overview(start, stop).unwrap(),
+                    d.overview_daily,
+                    d.overview_providers,
+                    d.overview_models,
+                )
+            );
+        };
+        check(query);
+        check(DashboardQuery {
+            overview_start: end - Duration::minutes(1),
+            overview_end: end + Duration::minutes(1),
+            ..query
+        });
+        check(DashboardQuery {
+            seven_start: query.seven_start + Duration::seconds(20),
+            thirty_start: query.thirty_start + Duration::seconds(20),
+            now_end: end + Duration::seconds(20),
+            ..query
+        });
+        let mut changed = events[5].clone();
+        changed.timestamp = end - Duration::seconds(10);
+        changed.session_id = None;
+        changed.project_name = Some("moved".into());
+        changed.reported_cost_usd = None;
+        db.upsert_usage_events_with_summary(&[changed.clone()])
+            .unwrap();
+        check(query);
+        db.update_estimated_costs(&[(changed.id, Some(12.5))])
+            .unwrap();
+        check(query);
+        db.replace_usage_events_for_provider(Provider::Codex, Some(end - Duration::days(10)), &[])
+            .unwrap();
+        check(query);
+        db.clear_usage_and_cursors().unwrap();
+        check(query);
+        db.insert_usage_events(&events[..3]).unwrap();
+        check(query);
+    }
+
+    #[test]
+    fn clearing_then_reusing_an_hour_cannot_reuse_cached_totals() {
+        let db = Database::open_in_memory().unwrap();
+        let repo = UsageRepository::new(db.clone());
+        let totals = || {
+            repo.load_overview_range(DateTime::UNIX_EPOCH, Utc::now() + chrono::Duration::days(1))
+                .unwrap()
+                .0
+                .total_tokens
+        };
+        let mut turn = event("same", None, 10);
+        db.insert_usage_events(&[turn.clone()]).unwrap();
+        assert_eq!(totals(), 10);
+        db.clear_usage_and_cursors().unwrap();
+        let remaining: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM usage_hours", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+        // No intervening read: the cache still knows the original hour.
+        turn.total_tokens = 20;
+        db.insert_usage_events(&[turn]).unwrap();
+        assert_eq!(totals(), 20);
+    }
+
+    #[test]
+    fn counting_sessions_outside_dashboard_dates_needs_no_calendar_conversion() {
+        let db = Database::open_in_memory().unwrap();
+        let mut future = event("future", None, 10);
+        // Valid in chrono, but outside SQLite's local calendar.
+        future.timestamp = DateTime::from_timestamp(253_402_300_800, 0).unwrap();
+        let mut past = event("past", None, 20);
+        past.timestamp = DateTime::from_timestamp(-1, 0).unwrap();
+        past.session_id = None;
+        past.source_file = None;
+        db.insert_usage_events(&[future, past]).unwrap();
+        let start = DateTime::from_timestamp(-3600, 0).unwrap();
+        let data = UsageRepository::new(db)
+            .load_dashboard(DashboardQuery {
+                today_start: start,
+                seven_start: start,
+                thirty_start: start,
+                heatmap_start: start,
+                overview_start: start,
+                overview_end: DateTime::UNIX_EPOCH,
+                now_end: DateTime::UNIX_EPOCH,
+                session_load: SessionLoad::Count,
+            })
+            .unwrap();
+        assert_eq!(data.session_count, 2);
+        assert_eq!(data.overview.total_tokens, 20);
+    }
+
+    #[test]
+    fn sessions_match_sql_across_hours_filters_and_edits() {
+        let db = Database::open_in_memory().unwrap();
+        let repo = UsageRepository::new(db.clone());
+        let cutoff = DateTime::from_timestamp(7200, 0).unwrap();
+        let check = || {
+            for provider in [None, Some(Provider::Claude), Some(Provider::Codex)] {
+                for ended_after in [None, Some(cutoff)] {
+                    let query = SessionQuery {
+                        provider,
+                        ended_after,
+                    };
+                    let expected = db
+                        .with_reader(|conn| crate::usage_repository::query_sessions(conn, query))
+                        .unwrap();
+                    assert_eq!(repo.get_sessions_matching(query).unwrap(), expected);
+                }
+            }
+        };
+        check();
+        assert!(repo.get_session_providers().unwrap().is_empty());
+        let mut events = Vec::new();
+        for (id, time) in [
+            ("early", -1),
+            ("last", 7200),
+            ("no-id", 7800),
+            ("same-file", 7900),
+            ("no-file", 8000),
+            ("other", 7100),
+            ("path", 7300),
+        ] {
+            let mut e = event(id, Some(id), 15);
+            e.timestamp = DateTime::from_timestamp(time, 0).unwrap();
+            e.estimated_cost_usd = None;
+            e.model = None;
+            match id {
+                "early" => {
+                    e.model = Some("z".into());
+                    e.estimated_cost_usd = Some(0.25);
+                }
+                "last" => {
+                    e.model = Some("a".into());
+                    e.reported_cost_usd = Some(0.5);
+                    e.estimated_cost_usd = Some(8.0);
+                }
+                "no-id" | "same-file" => e.session_id = None,
+                "no-file" => {
+                    e.session_id = None;
+                    e.source_file = None;
+                    e.project_name = None;
+                    e.project_path = None;
+                }
+                "other" => e.provider = Provider::Claude,
+                "path" => e.project_path = Some("/other".into()),
+                _ => unreachable!(),
+            }
+            events.push(e);
+        }
+        db.insert_usage_events(&events).unwrap();
+        check();
+        let latest = &mut events[1];
+        latest.timestamp = cutoff - chrono::Duration::seconds(1);
+        latest.reported_cost_usd = None;
+        db.upsert_usage_events_with_summary(std::slice::from_ref(latest))
+            .unwrap();
+        check();
+        db.clear_usage_and_cursors().unwrap();
+        check();
+    }
+
+    #[test]
+    fn session_identity_matches_sql_when_latest_turns_tie() {
+        let db = Database::open_in_memory().unwrap();
+        let mut explicit = event("explicit", Some("explicit"), 1);
+        explicit.source_file = Some("session".into());
+        explicit.model = Some("z".into());
+        let mut implicit = explicit.clone();
+        implicit.id = "implicit".into();
+        implicit.source_event_id = Some("implicit".into());
+        implicit.session_id = None;
+        implicit.model = Some("a".into());
+        db.insert_usage_events(&[explicit, implicit]).unwrap();
+        let expected = db
+            .with_reader(|conn| {
+                crate::usage_repository::query_sessions(conn, SessionQuery::default())
+            })
+            .unwrap();
+        assert_eq!(UsageRepository::new(db).get_sessions().unwrap(), expected);
     }
 
     #[test]

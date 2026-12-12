@@ -1,3 +1,7 @@
+mod hours;
+
+pub(crate) use hours::{HourCache, hour_start};
+
 use std::{borrow::Cow, path::Path};
 
 use chrono::{DateTime, Utc};
@@ -156,7 +160,25 @@ impl SessionSummary {
             return true;
         }
         let query = query.to_ascii_lowercase();
-        let haystacks: [Option<Cow<'_, str>>; 7] = [
+        self.search_fields()
+            .any(|value| value.to_ascii_lowercase().contains(query.as_str()))
+    }
+
+    /// Normalize once for repeated substring searches. NUL separates fields
+    /// so a match cannot span e.g. the end of a title and start of a path.
+    /// Use matches_query directly if the query itself contains NUL.
+    pub fn search_text(&self) -> String {
+        let mut text = String::new();
+        for field in self.search_fields() {
+            text.push_str(&field);
+            text.push('\0');
+        }
+        text.make_ascii_lowercase();
+        text
+    }
+
+    fn search_fields(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        [
             Some(Cow::Owned(self.title())),
             self.project_label().map(Cow::Owned),
             self.project_path.as_deref().map(Cow::Borrowed),
@@ -164,11 +186,9 @@ impl SessionSummary {
             self.session_id.as_deref().map(Cow::Borrowed),
             self.source_file.as_deref().map(Cow::Borrowed),
             Some(Cow::Borrowed(self.provider.display_name())),
-        ];
-        haystacks
-            .into_iter()
-            .flatten()
-            .any(|value| value.to_ascii_lowercase().contains(query.as_str()))
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -275,7 +295,28 @@ impl UsageRepository {
     }
 
     pub fn load_dashboard(&self, query: DashboardQuery) -> Result<DashboardSnapshot, StorageError> {
-        let mut snapshot = self.database.with_reader(|connection| {
+        let mut snapshot = self.dashboard_totals(query)?;
+        let filter = match query.session_load {
+            SessionLoad::Skip | SessionLoad::Count => return Ok(snapshot),
+            SessionLoad::List(filter) | SessionLoad::ListAndCount(filter) => filter,
+        };
+        self.database.with_reader(|connection| {
+            snapshot.sessions = query_sessions(connection, filter)?;
+            if matches!(query.session_load, SessionLoad::ListAndCount(_)) {
+                snapshot.session_count = if filter.is_unfiltered() {
+                    snapshot.sessions.len() as u64
+                } else {
+                    query_session_count(connection)?
+                };
+            }
+            Ok(snapshot)
+        })
+    }
+
+    // Keep the original grouped SQL for windows that don't fit in memory.
+    fn uncached_dashboard(&self, query: DashboardQuery) -> Result<DashboardSnapshot, StorageError> {
+        self.database.with_reader(|connection| {
+            let tx = connection.unchecked_transaction()?;
             let (today, seven_days, thirty_days, overview) = query_windowed_overviews(
                 connection,
                 query.today_start,
@@ -287,7 +328,7 @@ impl UsageRepository {
             )?;
             let (heatmap_daily, heatmap_models) =
                 query_heatmap(connection, query.heatmap_start, query.now_end)?;
-            Ok(DashboardSnapshot {
+            let snapshot = DashboardSnapshot {
                 today,
                 seven_days,
                 thirty_days,
@@ -313,33 +354,15 @@ impl UsageRepository {
                 models: query_model_usage(connection, query.thirty_start, query.now_end)?,
                 projects: query_project_usage(connection, query.thirty_start, query.now_end)?,
                 sessions: Vec::new(),
-                session_count: 0,
-            })
-        })?;
-        if query.session_load == SessionLoad::Skip {
-            return Ok(snapshot);
-        }
-        self.database.with_reader(|connection| {
-            match query.session_load {
-                SessionLoad::Skip => {}
-                SessionLoad::Count => {
-                    snapshot.session_count = query_session_count(connection)?;
-                }
-                SessionLoad::List(filter) => {
-                    snapshot.sessions = query_sessions(connection, filter)?;
-                }
-                SessionLoad::ListAndCount(filter) => {
-                    snapshot.sessions = query_sessions(connection, filter)?;
-                    snapshot.session_count = if filter.is_unfiltered() {
-                        snapshot.sessions.len() as u64
-                    } else {
-                        query_session_count(connection)?
-                    };
-                }
-            }
-            Ok(())
-        })?;
-        Ok(snapshot)
+                session_count: if query.session_load == SessionLoad::Count {
+                    query_session_count(connection)?
+                } else {
+                    0
+                },
+            };
+            tx.commit()?;
+            Ok(snapshot)
+        })
     }
 
     pub fn load_overview_range(
@@ -347,14 +370,7 @@ impl UsageRepository {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<OverviewRangeData, StorageError> {
-        self.database.with_reader(|connection| {
-            Ok((
-                query_overview(connection, start, end)?,
-                query_daily_usage(connection, start, end)?,
-                query_provider_usage(connection, start, end)?,
-                query_model_usage(connection, start, end)?,
-            ))
-        })
+        self.range_totals(start, end)
     }
 
     pub fn get_overview(
@@ -445,16 +461,21 @@ impl UsageRepository {
         &self,
         query: SessionQuery,
     ) -> Result<Vec<SessionSummary>, StorageError> {
-        self.database
-            .with_reader(|connection| query_sessions(connection, query))
+        self.session_totals(query)
     }
 
     pub fn get_session_providers(&self) -> Result<Vec<Provider>, StorageError> {
         self.database.with_reader(|connection| {
+            // Seek to the next distinct key in idx_usage_events_provider
+            // instead of visiting every turn of every session.
             let mut statement = connection.prepare_cached(
-                "SELECT DISTINCT provider
-             FROM usage_events
-             ORDER BY provider ASC",
+                "WITH RECURSIVE choices(provider) AS (
+                    SELECT MIN(provider) FROM usage_events
+                    UNION ALL
+                    SELECT (SELECT MIN(provider) FROM usage_events WHERE provider > choices.provider)
+                    FROM choices WHERE provider IS NOT NULL
+                 )
+                 SELECT provider FROM choices WHERE provider IS NOT NULL ORDER BY provider",
             )?;
             let rows = statement.query_map([], |row| parse_provider(row.get(0)?, 0))?;
             let mut providers = Vec::new();
@@ -487,6 +508,22 @@ fn overview_from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result
         total_tokens: from_sqlite_u64(row.get(offset + 6)?),
         estimated_cost_usd: row.get(offset + 7)?,
     })
+}
+
+fn query_range(
+    connection: &Connection,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<OverviewRangeData, StorageError> {
+    let tx = connection.unchecked_transaction()?;
+    let range = (
+        query_overview(&tx, start, end)?,
+        query_daily_usage(&tx, start, end)?,
+        query_provider_usage(&tx, start, end)?,
+        query_model_usage(&tx, start, end)?,
+    );
+    tx.commit()?;
+    Ok(range)
 }
 
 fn query_overview(
@@ -830,7 +867,7 @@ fn query_session_count(connection: &Connection) -> Result<u64, StorageError> {
         .map_err(StorageError::from)
 }
 
-fn query_sessions(
+pub(crate) fn query_sessions(
     connection: &Connection,
     query: SessionQuery,
 ) -> Result<Vec<SessionSummary>, StorageError> {

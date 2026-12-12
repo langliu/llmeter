@@ -143,7 +143,41 @@ pub fn run(connection: &Connection) -> Result<(), StorageError> {
             [],
         )?;
     }
-    connection.pragma_update(None, "user_version", 11)?;
+    if version < 12 {
+        let migration = connection.unchecked_transaction()?;
+        // A re-created hour must never match a cached revision, even after a
+        // clear on another connection. INSERTs are batched by touch_usage_hours.
+        migration.execute_batch(
+            "CREATE TABLE IF NOT EXISTS usage_hours (
+                 revision INTEGER PRIMARY KEY AUTOINCREMENT, start INTEGER NOT NULL UNIQUE
+             );
+             INSERT OR IGNORE INTO usage_hours(start)
+                 SELECT DISTINCT timestamp - ((timestamp % 3600 + 3600) % 3600)
+                 FROM usage_events;",
+        )?;
+        create_usage_hour_triggers(&migration)?;
+        migration.pragma_update(None, "user_version", 12)?;
+        migration.commit()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn create_usage_hour_triggers(connection: &Connection) -> Result<(), StorageError> {
+    // Updates and deletes can change an hour not present in the incoming
+    // batch. Only retain the old hour if it still contains usage.
+    let old_hour = "OLD.timestamp - ((OLD.timestamp % 3600 + 3600) % 3600)";
+    for action in ["delete", "update"] {
+        connection.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS usage_hour_{action} AFTER {action} ON usage_events BEGIN
+                 DELETE FROM usage_hours WHERE start = {old_hour};
+                 INSERT INTO usage_hours(start)
+                     SELECT {old_hour} WHERE EXISTS (
+                         SELECT 1 FROM usage_events
+                         WHERE timestamp >= {old_hour} AND timestamp < {old_hour} + 3600
+                     );
+             END;"
+        ))?;
+    }
     Ok(())
 }
 
@@ -282,8 +316,33 @@ mod tests {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            11
+            12
         );
+    }
+
+    #[test]
+    fn upgrade_indexes_existing_hours_including_before_the_epoch() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 11;
+             CREATE TABLE usage_events (
+                id TEXT PRIMARY KEY, provider TEXT, model TEXT, project_path TEXT,
+                session_id TEXT, source_file TEXT, timestamp INTEGER
+             );
+             INSERT INTO usage_events(id, timestamp) VALUES
+                ('a', -1), ('b', 0), ('c', 3599), ('d', 3600);",
+        )
+        .unwrap();
+        run(&db).unwrap();
+        run(&db).unwrap();
+        let hours = db
+            .prepare("SELECT start FROM usage_hours ORDER BY start")
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(hours, [-3600, 0, 3600]);
     }
 
     #[test]
