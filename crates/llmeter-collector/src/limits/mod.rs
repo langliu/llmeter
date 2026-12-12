@@ -3312,7 +3312,8 @@ mod tests {
     #[test]
     fn zcode_authorization_required_preserves_cached_limits() {
         let collector = LimitCollector::new(Database::open_in_memory().unwrap());
-        let now = Utc::now();
+        // Both fixed reset times in zcode_usage_body must still be in the future.
+        let now = DateTime::<Utc>::from_timestamp(1_795_811_400, 0).unwrap();
         let blocked = || ProviderFetch::Failed(LimitFetchError::zcode_authorization_required());
         let empty = collector.finish(Provider::ZCode, blocked(), now);
         assert!(empty.authorization_required);
