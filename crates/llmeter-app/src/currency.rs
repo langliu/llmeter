@@ -69,6 +69,20 @@ pub fn convert_usd(usd: f64, currency: DisplayCurrency, rates: &ExchangeRates) -
 
 pub fn format_amount(usd: f64, currency: DisplayCurrency, rates: &ExchangeRates) -> String {
     let amount = convert_usd(usd, currency, rates);
+    // Hourly subtotals can move an exact half-cent by one floating-point
+    // step. Only snap that immediate neighbor, never pre-round other amounts.
+    let scale = if currency == DisplayCurrency::Jpy {
+        2.0
+    } else {
+        200.0
+    };
+    let units = (amount * scale).round();
+    let half = units / scale;
+    let amount = if units % 2.0 != 0.0 && (half.next_down()..=half.next_up()).contains(&amount) {
+        half
+    } else {
+        amount
+    };
     match currency {
         DisplayCurrency::Jpy => format!("{} {}", currency.symbol(), amount.round() as i64),
         _ => format!("{} {:.2}", currency.symbol(), amount),
@@ -104,6 +118,27 @@ mod tests {
             format_amount(1.23, DisplayCurrency::Usd, &rates()),
             "$ 1.23"
         );
+    }
+
+    #[test]
+    fn display_does_not_round_twice_near_a_currency_boundary() {
+        let rates = rates();
+        let usd = |value| format_amount(value, DisplayCurrency::Usd, &rates);
+        assert_eq!(usd(0.0049999999), "$ 0.00");
+        assert_eq!(usd(0.005), "$ 0.01");
+        assert_eq!(usd(0.0450000001), "$ 0.05");
+        let jpy = |value| format_amount(value / rates.jpy, DisplayCurrency::Jpy, &rates);
+        assert_eq!(jpy(0.4999999999), "JPY 0");
+        assert_eq!(jpy(0.5), "JPY 1");
+    }
+
+    #[test]
+    fn grouped_costs_display_the_same_at_a_half_cent() {
+        let turns = [0.001, 0.003, 0.041];
+        let grouped = turns[0] + (turns[1] + turns[2]);
+        let display = |usd| format_amount(usd, DisplayCurrency::Usd, &rates());
+        assert_eq!(display(grouped), display(0.045));
+        assert_ne!(display(0.04499), display(0.04501));
     }
 
     #[test]
