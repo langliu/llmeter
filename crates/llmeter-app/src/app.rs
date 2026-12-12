@@ -1,12 +1,16 @@
-use std::time::{Duration, Instant};
+use std::{
+    cell::{OnceCell, RefCell},
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Datelike, Days, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, ParentElement, Render, ScrollHandle, Size,
-    Styled, Subscription, Window, div, point, px, size,
+    App, AppContext, ClipboardItem, Context, Entity, ParentElement, Render, ScrollHandle, Styled,
+    Subscription, UniformListScrollHandle, Window, div, point, px,
 };
 use gpui_component::{
-    VirtualListScrollHandle, WindowExt,
+    WindowExt,
     calendar::Date,
     date_picker::{DatePickerEvent, DatePickerState, DateTime as PickerDateTime},
     input::{InputEvent, InputState},
@@ -28,7 +32,7 @@ use crate::{
     },
     shell::{AppShellGlobal, MENU_BAR_SETTING, setting_flag},
     state::{DashboardCache, OverviewRangeSnapshot, UiSnapshot, local_midnight},
-    views::dashboard::{DashboardPage, HeatmapView, dashboard},
+    views::dashboard::{DashboardPage, DetailModelUsage, HeatmapView, dashboard},
     views::palette::Palette,
     views::sessions::{
         SessionDetailView, SessionProviderFilter, SessionRangeFilter, session_detail_sheet,
@@ -173,37 +177,32 @@ struct OverviewRangeUpdate {
     generation: u64,
 }
 
-struct SessionsUpdate {
-    sessions: Result<Vec<SessionSummary>, String>,
-    available_providers: Vec<Provider>,
-    provider: SessionProviderFilter,
-    range: SessionRangeFilter,
-    generation: u64,
-}
-
 /// Lazily rebuilt search/filter indices for the sessions page. Filter inputs
 /// and the sessions list itself only change on user action or a session query
 /// update, so rendering must not recompute them every frame.
+#[derive(Default)]
 struct SessionFilterCache {
     valid: bool,
     query: String,
     provider: SessionProviderFilter,
     range: SessionRangeFilter,
     project: Option<String>,
-    revision: u64,
-    indices: std::rc::Rc<Vec<usize>>,
-    /// Uniform row-height estimates for the sessions virtual list, rebuilt
-    /// together with `indices` so rendering does not reallocate O(n) per frame.
-    row_sizes: std::rc::Rc<Vec<Size<gpui::Pixels>>>,
+    indices: Rc<Vec<usize>>,
 }
 
 #[derive(Default)]
 struct SessionDerivedCache {
-    providers_valid: bool,
-    projects_valid: bool,
-    revision: u64,
-    providers: std::rc::Rc<Vec<Provider>>,
-    projects: std::rc::Rc<Vec<String>>,
+    providers: OnceCell<Vec<Provider>>,
+    projects: OnceCell<Vec<String>>,
+    search: OnceCell<Vec<String>>,
+}
+
+struct SessionLoadTask {
+    provider: SessionProviderFilter,
+    range: SessionRangeFilter,
+    refresh_pending: bool,
+    // Dropping this handle cancels delivery after navigation or a filter change.
+    _task: gpui::Task<()>,
 }
 
 pub struct LLMeterView {
@@ -214,8 +213,7 @@ pub struct LLMeterView {
     snapshot_receiver: std::sync::mpsc::Receiver<SnapshotUpdate>,
     overview_sender: std::sync::mpsc::Sender<OverviewRangeUpdate>,
     overview_receiver: std::sync::mpsc::Receiver<OverviewRangeUpdate>,
-    sessions_sender: std::sync::mpsc::Sender<SessionsUpdate>,
-    sessions_receiver: std::sync::mpsc::Receiver<SessionsUpdate>,
+    session_load: Option<SessionLoadTask>,
     star_receiver: std::sync::mpsc::Receiver<Option<u64>>,
     pub(crate) star_count: Option<u64>,
     pub(crate) limits: LimitsSnapshot,
@@ -223,6 +221,7 @@ pub struct LLMeterView {
     pending_alert_toasts: Vec<LimitAlert>,
     pub(crate) menu_bar_enabled: bool,
     pub(crate) snapshot: UiSnapshot,
+    pub(crate) provider_model_ranking: OnceCell<Rc<[DetailModelUsage]>>,
     dashboard_cache: Option<DashboardCache>,
     pub(crate) active_page: DashboardPage,
     pub(crate) session_provider: SessionProviderFilter,
@@ -230,7 +229,7 @@ pub struct LLMeterView {
     pub(crate) session_project: Option<String>,
     pub(crate) session_available_providers: Vec<Provider>,
     pub(crate) session_search: Entity<InputState>,
-    pub(crate) session_scroll: VirtualListScrollHandle,
+    pub(crate) session_scroll: UniformListScrollHandle,
     pub(crate) session_project_open: bool,
     pub(crate) session_provider_open: bool,
     pub(crate) copied_session: Option<String>,
@@ -252,15 +251,12 @@ pub struct LLMeterView {
     applied_snapshot_generation: u64,
     overview_generation: u64,
     applied_overview_generation: u64,
-    sessions_generation: u64,
-    applied_sessions_generation: u64,
     has_session_count: bool,
     last_sync_reload: Option<Instant>,
-    sessions_data_revision: u64,
-    session_filter_cache: std::cell::RefCell<SessionFilterCache>,
-    session_derived_cache: std::cell::RefCell<SessionDerivedCache>,
+    session_filter_cache: RefCell<SessionFilterCache>,
+    session_derived_cache: SessionDerivedCache,
     heatmap_data_revision: u64,
-    heatmap_cells_cache: std::cell::RefCell<crate::views::dashboard::HeatmapCellsCache>,
+    heatmap_cells_cache: RefCell<crate::views::dashboard::HeatmapCellsCache>,
     pub(crate) hook_codex: Option<llmeter_collector::hooks::HookStatus>,
     pub(crate) hook_claude: Option<llmeter_collector::hooks::HookStatus>,
     _search_subscription: Subscription,
@@ -279,11 +275,11 @@ impl LLMeterView {
     ) -> Self {
         let repository = UsageRepository::new(collector.engine().database().clone());
         let limits = limit_store.read(cx).snapshot().clone();
+        let limits_refreshing = limit_store.read(cx).refreshing();
         let menu_bar_enabled = setting_flag(repository.database(), MENU_BAR_SETTING);
         let (star_sender, star_receiver) = std::sync::mpsc::channel();
         let (snapshot_sender, snapshot_receiver) = std::sync::mpsc::channel();
         let (overview_sender, overview_receiver) = std::sync::mpsc::channel();
-        let (sessions_sender, sessions_receiver) = std::sync::mpsc::channel();
         let theme_pref = ThemePreference::from_setting(
             repository.database().get_setting("theme").ok().flatten(),
         );
@@ -406,15 +402,26 @@ impl LLMeterView {
                 }
             });
         });
-        let _limit_subscription = cx.subscribe(&limit_store, |this, store, event, cx| {
-            let store = store.read(cx);
-            this.limits = store.snapshot().clone();
-            this.limits_refreshing = store.refreshing();
-            if let LimitStoreEvent::Alerts(alerts) = event {
-                this.pending_alert_toasts.extend(alerts.iter().cloned());
-            }
-            cx.notify();
-        });
+        let _limit_subscription =
+            cx.subscribe(&limit_store, |this, store, event, cx| match event {
+                LimitStoreEvent::Updated => {
+                    let store = store.read(cx);
+                    this.limits_refreshing = store.refreshing();
+                    if !this.limits_refreshing {
+                        this.limits.clone_from(store.snapshot());
+                    }
+                    if matches!(
+                        this.active_page,
+                        DashboardPage::Overview | DashboardPage::Limits
+                    ) {
+                        cx.notify();
+                    }
+                }
+                LimitStoreEvent::Alerts(alerts) => {
+                    this.pending_alert_toasts.extend(alerts.iter().cloned());
+                    cx.notify();
+                }
+            });
         let mut view = Self {
             collector,
             limit_store,
@@ -422,15 +429,15 @@ impl LLMeterView {
             snapshot_receiver,
             overview_sender,
             overview_receiver,
-            sessions_sender,
-            sessions_receiver,
+            session_load: None,
             star_receiver,
             star_count: None,
             limits,
-            limits_refreshing: false,
+            limits_refreshing,
             pending_alert_toasts: Vec::new(),
             menu_bar_enabled,
             snapshot,
+            provider_model_ranking: OnceCell::new(),
             dashboard_cache,
             active_page: DashboardPage::Overview,
             session_provider: SessionProviderFilter::All,
@@ -438,7 +445,7 @@ impl LLMeterView {
             session_project: None,
             session_available_providers: initial_session_providers,
             session_search,
-            session_scroll: VirtualListScrollHandle::new(),
+            session_scroll: UniformListScrollHandle::new(),
             session_project_open: false,
             session_provider_open: false,
             copied_session: None,
@@ -460,26 +467,12 @@ impl LLMeterView {
             applied_snapshot_generation: 0,
             overview_generation: 0,
             applied_overview_generation: 0,
-            sessions_generation: 0,
-            applied_sessions_generation: 0,
             has_session_count,
             last_sync_reload: None,
-            sessions_data_revision: 0,
-            session_filter_cache: std::cell::RefCell::new(SessionFilterCache {
-                valid: false,
-                query: String::new(),
-                provider: SessionProviderFilter::All,
-                range: SessionRangeFilter::All,
-                project: None,
-                revision: 0,
-                indices: std::rc::Rc::new(Vec::new()),
-                row_sizes: std::rc::Rc::new(Vec::new()),
-            }),
-            session_derived_cache: std::cell::RefCell::new(SessionDerivedCache::default()),
+            session_filter_cache: RefCell::default(),
+            session_derived_cache: SessionDerivedCache::default(),
             heatmap_data_revision: 0,
-            heatmap_cells_cache: std::cell::RefCell::new(
-                crate::views::dashboard::HeatmapCellsCache::default(),
-            ),
+            heatmap_cells_cache: RefCell::default(),
             hook_codex: llmeter_collector::hooks::codex_hook_status().ok(),
             hook_claude: llmeter_collector::hooks::claude_hook_status().ok(),
             _search_subscription,
@@ -498,7 +491,7 @@ impl LLMeterView {
             loop {
                 if this
                     .update(cx, |view, cx| {
-                        if view.refresh_from_events() {
+                        if view.refresh_from_events(cx) {
                             cx.notify();
                         }
                     })
@@ -619,7 +612,9 @@ impl LLMeterView {
                 store.set_page_visible(page == DashboardPage::Limits, cx)
             });
             if page == DashboardPage::Sessions {
-                self.reload_filtered_sessions();
+                self.reload_filtered_sessions(cx);
+            } else {
+                self.session_load = None;
             }
             cx.notify();
         }
@@ -766,7 +761,7 @@ impl LLMeterView {
         }
         self.session_provider = filter;
         self.reset_session_scroll();
-        self.reload_filtered_sessions();
+        self.reload_filtered_sessions(cx);
         cx.notify();
     }
 
@@ -776,7 +771,7 @@ impl LLMeterView {
         }
         self.session_range = filter;
         self.reset_session_scroll();
-        self.reload_filtered_sessions();
+        self.reload_filtered_sessions(cx);
         cx.notify();
     }
 
@@ -790,60 +785,84 @@ impl LLMeterView {
         }
     }
 
-    fn reload_filtered_sessions(&mut self) {
-        if cfg!(test) || self.active_page != DashboardPage::Sessions {
+    fn reload_filtered_sessions(&mut self, cx: &Context<Self>) {
+        if self.active_page != DashboardPage::Sessions {
             return;
         }
-        self.sessions_generation = self.sessions_generation.wrapping_add(1);
-        let update = (
-            self.session_provider,
-            self.session_range,
-            self.sessions_generation,
-        );
-        let collector = self.collector.clone();
-        let sender = self.sessions_sender.clone();
+        // Compare filter choices, not the moving timestamp of a relative range.
+        // Publish the current read even if a busy collector requests another.
+        if let Some(load) = &mut self.session_load
+            && load.provider == self.session_provider
+            && load.range == self.session_range
+        {
+            load.refresh_pending = true;
+            return;
+        }
+        let repository = UsageRepository::new(self.collector.engine().database().clone());
         let query = self.session_query();
-        std::thread::Builder::new()
-            .name("llmeter-sessions".into())
-            .spawn(move || {
-                let repository = UsageRepository::new(collector.engine().database().clone());
-                let available_providers = repository.get_session_providers().unwrap_or_default();
-                let _ = sender.send(SessionsUpdate {
-                    sessions: repository
+        let task = cx.spawn(async move |this, cx| {
+            let (sessions, providers) = cx
+                .background_executor()
+                .spawn(async move {
+                    let providers = repository.get_session_providers().ok();
+                    let sessions = repository
                         .get_sessions_matching(query)
-                        .map_err(|error| format!("session query failed: {error}")),
-                    available_providers,
-                    provider: update.0,
-                    range: update.1,
-                    generation: update.2,
-                });
-            })
-            .ok();
+                        .map_err(|error| format!("session query failed: {error}"));
+                    (sessions, providers)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let pending = view
+                    .session_load
+                    .take()
+                    .is_some_and(|load| load.refresh_pending);
+                if view.apply_sessions(sessions, providers) {
+                    cx.notify();
+                }
+                if pending {
+                    view.reload_filtered_sessions(cx);
+                }
+            });
+        });
+        self.session_load = Some(SessionLoadTask {
+            provider: self.session_provider,
+            range: self.session_range,
+            refresh_pending: false,
+            _task: task,
+        });
     }
 
-    fn apply_sessions(&mut self, update: SessionsUpdate) -> bool {
-        if update.generation < self.applied_sessions_generation {
-            return false;
-        }
-        if update.provider != self.session_provider || update.range != self.session_range {
-            return false;
-        }
-        match update.sessions {
+    fn apply_sessions(
+        &mut self,
+        sessions: Result<Vec<SessionSummary>, String>,
+        providers: Option<Vec<Provider>>,
+    ) -> bool {
+        match sessions {
             Ok(sessions) => {
-                if let Some(project) = self.session_project.as_deref()
-                    && !sessions
-                        .iter()
-                        .any(|session| session.project_label().as_deref() == Some(project))
+                // An Overview link can select a new project without changing
+                // the provider/range query or any row returned by that query.
+                let cleared_project = self
+                    .session_project
+                    .take_if(|project| {
+                        !sessions.iter().any(|session| {
+                            session.project_label().as_deref() == Some(project.as_str())
+                        })
+                    })
+                    .is_some();
+                if providers
+                    .as_ref()
+                    .is_none_or(|p| *p == self.session_available_providers)
+                    && sessions == self.snapshot.sessions
                 {
-                    self.session_project = None;
+                    return cleared_project;
                 }
-                self.applied_sessions_generation = update.generation;
                 self.snapshot.sessions = sessions;
-                self.sessions_data_revision = self.sessions_data_revision.wrapping_add(1);
-                if !update.available_providers.is_empty()
-                    || self.session_available_providers.is_empty()
-                {
-                    self.session_available_providers = update.available_providers;
+                // Invalidate all derived data together, regardless of which
+                // menu or search result is requested first.
+                self.session_filter_cache.get_mut().valid = false;
+                self.session_derived_cache = SessionDerivedCache::default();
+                if let Some(providers) = providers {
+                    self.session_available_providers = providers;
                 }
                 true
             }
@@ -870,7 +889,11 @@ impl LLMeterView {
     }
 
     fn reset_session_scroll(&self) {
-        self.session_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.session_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.0), px(0.0)));
     }
 
     pub(crate) fn toggle_session_projects(&mut self, cx: &mut Context<Self>) {
@@ -986,13 +1009,11 @@ impl LLMeterView {
 
     pub(crate) fn refresh_limits(&mut self, cx: &mut Context<Self>) {
         self.limit_store.update(cx, |store, cx| store.refresh(cx));
-        cx.notify();
     }
 
     pub(crate) fn connect_zcode(&mut self, cx: &mut Context<Self>) {
         self.limit_store
             .update(cx, |store, cx| store.connect_zcode(cx));
-        cx.notify();
     }
 
     pub(crate) fn limit_alerts_enabled(&self, cx: &App) -> bool {
@@ -1017,8 +1038,8 @@ impl LLMeterView {
             return;
         }
         self.menu_bar_enabled = enabled;
-        self.limit_store.update(cx, |store, _| {
-            store.set_background_refresh(enabled || store.alerts_enabled())
+        self.limit_store.update(cx, |store, cx| {
+            store.set_background_refresh(enabled || store.alerts_enabled(), cx)
         });
         if let Some(shell) = cx.try_global::<AppShellGlobal>() {
             let shell = shell.0.clone();
@@ -1045,9 +1066,9 @@ impl LLMeterView {
             cx.notify();
             return;
         }
-        self.limit_store.update(cx, |store, _| {
+        self.limit_store.update(cx, |store, cx| {
             store.set_alerts_enabled(enabled);
-            store.set_background_refresh(enabled || self.menu_bar_enabled);
+            store.set_background_refresh(enabled || self.menu_bar_enabled, cx);
         });
         if enabled {
             // Posting is what makes macOS ask for notification permission, so
@@ -1077,14 +1098,12 @@ impl LLMeterView {
         }
     }
 
-    /// Mirrors today's usage and the limits into the menu bar dropdown.
-    pub(crate) fn visible_session_indices(&self, cx: &gpui::App) -> std::rc::Rc<Vec<usize>> {
-        let query = self.session_search.read(cx).value();
-        let query = query.to_string();
+    pub(crate) fn visible_session_indices(&self, cx: &gpui::App) -> Rc<Vec<usize>> {
+        let input = self.session_search.read(cx).value();
+        let query = input.trim();
         {
             let cache = self.session_filter_cache.borrow();
             if cache.valid
-                && cache.revision == self.sessions_data_revision
                 && cache.query == query
                 && cache.provider == self.session_provider
                 && cache.range == self.session_range
@@ -1096,6 +1115,16 @@ impl LLMeterView {
         // Computed only on a cache miss; keying the cache on the filter enum
         // instead of this timestamp is what makes Days7/30/90 hits possible.
         let range_start = self.session_range.start(Utc::now());
+        let needle = query.to_ascii_lowercase();
+        let search = (!needle.is_empty() && !needle.contains('\0')).then(|| {
+            self.session_derived_cache.search.get_or_init(|| {
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .map(SessionSummary::search_text)
+                    .collect()
+            })
+        });
         let indices = self
             .snapshot
             .sessions
@@ -1108,75 +1137,50 @@ impl LLMeterView {
                     session.project_label().as_deref() == Some(project.as_str())
                 })
             })
-            .filter(|(_, session)| session.matches_query(&query))
+            .filter(|(index, session)| match search {
+                Some(texts) => texts[*index].contains(&needle),
+                None => needle.is_empty() || session.matches_query(query),
+            })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        let indices = std::rc::Rc::new(indices);
-        let row_sizes = std::rc::Rc::new(
-            std::iter::repeat_n(
-                size(px(1.0), px(crate::views::sessions::SESSION_ROW_HEIGHT)),
-                indices.len(),
-            )
-            .collect::<Vec<_>>(),
-        );
+        let indices = Rc::new(indices);
         *self.session_filter_cache.borrow_mut() = SessionFilterCache {
             valid: true,
-            query,
+            query: query.into(),
             provider: self.session_provider,
             range: self.session_range,
             project: self.session_project.clone(),
-            revision: self.sessions_data_revision,
             indices: indices.clone(),
-            row_sizes,
         };
         indices
     }
 
-    /// Uniform row-height vector for the sessions virtual list, cached with
-    /// the filter indices so each frame does not rebuild it.
-    pub(crate) fn session_row_sizes(&self, cx: &gpui::App) -> std::rc::Rc<Vec<Size<gpui::Pixels>>> {
-        self.visible_session_indices(cx);
-        self.session_filter_cache.borrow().row_sizes.clone()
-    }
-
-    pub(crate) fn session_providers(&self) -> std::rc::Rc<Vec<Provider>> {
-        {
-            let cache = self.session_derived_cache.borrow();
-            if cache.providers_valid && cache.revision == self.sessions_data_revision {
-                return cache.providers.clone();
-            }
-        }
-        let mut providers: Vec<Provider> = if !self.session_available_providers.is_empty() {
-            self.session_available_providers.clone()
-        } else {
-            let mut providers = Vec::new();
-            for session in &self.snapshot.sessions {
-                if !providers.contains(&session.provider) {
-                    providers.push(session.provider);
+    pub(crate) fn session_providers(&self) -> &[Provider] {
+        self.session_derived_cache.providers.get_or_init(|| {
+            let mut providers = self.session_available_providers.clone();
+            if providers.is_empty() {
+                for session in &self.snapshot.sessions {
+                    if !providers.contains(&session.provider) {
+                        providers.push(session.provider);
+                    }
                 }
             }
+            providers.sort_by_key(|provider| provider.display_name());
             providers
-        };
-        providers.sort_by_key(|provider| provider.display_name());
-        let providers = std::rc::Rc::new(providers);
-        let mut cache = self.session_derived_cache.borrow_mut();
-        cache.providers_valid = true;
-        cache.revision = self.sessions_data_revision;
-        cache.providers = providers.clone();
-        providers
+        })
     }
 
     pub(crate) fn cached_heatmap_cells(
         &self,
         today: NaiveDate,
-    ) -> std::rc::Rc<Vec<crate::views::dashboard::HeatmapCell>> {
+    ) -> Rc<Vec<crate::views::dashboard::HeatmapCell>> {
         {
             let cache = self.heatmap_cells_cache.borrow();
             if cache.valid && cache.revision == self.heatmap_data_revision && cache.today == today {
                 return cache.cells.clone();
             }
         }
-        let cells = std::rc::Rc::new(crate::views::dashboard::build_heatmap_cells(
+        let cells = Rc::new(crate::views::dashboard::build_heatmap_cells(
             &self.snapshot.heatmap_daily,
             &self.snapshot.heatmap_models,
             today,
@@ -1191,30 +1195,21 @@ impl LLMeterView {
         cells
     }
 
-    pub(crate) fn session_projects(&self) -> std::rc::Rc<Vec<String>> {
-        {
-            let cache = self.session_derived_cache.borrow();
-            if cache.projects_valid && cache.revision == self.sessions_data_revision {
-                return cache.projects.clone();
-            }
-        }
-        let mut names = self
-            .snapshot
-            .sessions
-            .iter()
-            .filter_map(SessionSummary::project_label)
-            .collect::<Vec<_>>();
-        names.sort();
-        names.dedup();
-        let names = std::rc::Rc::new(names);
-        let mut cache = self.session_derived_cache.borrow_mut();
-        cache.projects_valid = true;
-        cache.revision = self.sessions_data_revision;
-        cache.projects = names.clone();
-        names
+    pub(crate) fn session_projects(&self) -> &[String] {
+        self.session_derived_cache.projects.get_or_init(|| {
+            let mut names = self
+                .snapshot
+                .sessions
+                .iter()
+                .filter_map(SessionSummary::project_label)
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names.dedup();
+            names
+        })
     }
 
-    fn refresh_from_events(&mut self) -> bool {
+    fn refresh_from_events(&mut self, cx: &Context<Self>) -> bool {
         let mut changed = false;
         let mut pending_reload = None;
         while let Some(event) = self.collector.try_recv() {
@@ -1236,23 +1231,29 @@ impl LLMeterView {
                         pending_reload = Some(Some((Utc::now(), result.warnings)));
                     } else {
                         self.snapshot.last_sync = Some(Utc::now());
+                        changed |= self.shows_sync_time();
                     }
                 }
                 CollectorEvent::PricingUpdated => {
                     pending_reload.get_or_insert(None);
                 }
                 CollectorEvent::FxUpdated(rates) => {
+                    changed |= self.fx_rates != rates;
                     self.fx_rates = rates;
                 }
             }
-            changed = true;
         }
         while let Ok(stars) = self.star_receiver.try_recv() {
+            changed |= self.star_count != stars;
             self.star_count = stars;
-            changed = true;
         }
         if let Some(sync) = pending_reload {
+            // Only the initial-load retry control displays snapshot progress.
+            // Otherwise wait for the data before invalidating the page.
+            changed |=
+                self.active_page == DashboardPage::Overview && self.snapshot.today_start.is_none();
             self.reload_snapshot(sync);
+            self.reload_filtered_sessions(cx);
         }
         while let Ok(update) = self.snapshot_receiver.try_recv() {
             if self.apply_snapshot(update) {
@@ -1261,12 +1262,10 @@ impl LLMeterView {
         }
         while let Ok(update) = self.overview_receiver.try_recv() {
             if self.apply_overview_range(update) {
-                changed = true;
-            }
-        }
-        while let Ok(update) = self.sessions_receiver.try_recv() {
-            if self.apply_sessions(update) {
-                changed = true;
+                changed |= matches!(
+                    self.active_page,
+                    DashboardPage::Overview | DashboardPage::Settings
+                );
             }
         }
         changed
@@ -1352,9 +1351,6 @@ impl LLMeterView {
                 generation: update_meta.2,
                 overview_generation: update_meta.3,
             });
-        }
-        if self.active_page == DashboardPage::Sessions {
-            self.reload_filtered_sessions();
         }
     }
 
@@ -1446,42 +1442,57 @@ impl LLMeterView {
         } else {
             snapshot.overview_range = self.snapshot.overview_range.clone();
         }
-        if snapshot_data_equivalent(&snapshot, &self.snapshot) {
-            // Only the sync bookkeeping changed; keep the old snapshot and skip
-            // the full-tree redraw.
-            self.snapshot.last_sync = snapshot.last_sync;
-            self.snapshot.warnings = snapshot.warnings;
-            return false;
+        // Always retain fresh data for later navigation, but only redraw if
+        // the active page (or the sidebar shared by every page) uses it.
+        let old = &self.snapshot;
+        let heatmap_changed = snapshot.heatmap_daily != old.heatmap_daily
+            || snapshot.heatmap_models != old.heatmap_models;
+        if heatmap_changed {
+            self.heatmap_data_revision = self.heatmap_data_revision.wrapping_add(1);
         }
-        // Dashboard loads never populate the session list (Count/Skip only);
-        // the full list lives in the old snapshot until the next
-        // session-update generation lands. Swap it across instead of cloning.
-        std::mem::swap(&mut snapshot.sessions, &mut self.snapshot.sessions);
-        self.heatmap_data_revision = self.heatmap_data_revision.wrapping_add(1);
-        self.snapshot = snapshot;
-        true
-    }
-}
+        let changed = snapshot.today.total_tokens != old.today.total_tokens
+            || snapshot.today.estimated_cost_usd != old.today.estimated_cost_usd
+            || (self.shows_sync_time() && snapshot.last_sync != old.last_sync)
+            || match self.active_page {
+                DashboardPage::Overview => {
+                    heatmap_changed
+                        || snapshot.today_start != old.today_start
+                        || snapshot.seven_days != old.seven_days
+                        || snapshot.thirty_days != old.thirty_days
+                        || snapshot.overview_range != old.overview_range
+                        || snapshot.session_count != old.session_count
+                        || snapshot.projects != old.projects
+                        || snapshot.detections != old.detections
+                }
+                DashboardPage::Providers => {
+                    snapshot.providers != old.providers
+                        || snapshot.models != old.models
+                        || snapshot.detections != old.detections
+                }
+                DashboardPage::Projects => snapshot.projects != old.projects,
+                DashboardPage::Settings => {
+                    snapshot.warnings.len() != old.warnings.len()
+                        || (self.settings_section == SettingsSection::Data
+                            && (snapshot.warnings != old.warnings
+                                || snapshot.detections != old.detections))
+                }
+                // Each of these has a separate data subscription.
+                DashboardPage::Sessions | DashboardPage::Limits => false,
+            };
 
-/// Compares every data-bearing field of two snapshots, ignoring volatile
-/// bookkeeping (last_sync, warnings) that changes on every sync.
-fn snapshot_data_equivalent(left: &UiSnapshot, right: &UiSnapshot) -> bool {
-    // `sessions` is deliberately excluded: dashboard loads always deliver an
-    // empty list and apply_snapshot carries the old one across, so comparing
-    // it here would compare the old list with itself. Real session-list
-    // changes arrive through the separately gated session-update path.
-    left.today_start == right.today_start
-        && left.today == right.today
-        && left.seven_days == right.seven_days
-        && left.thirty_days == right.thirty_days
-        && left.overview_range == right.overview_range
-        && left.heatmap_daily == right.heatmap_daily
-        && left.heatmap_models == right.heatmap_models
-        && left.providers == right.providers
-        && left.models == right.models
-        && left.projects == right.projects
-        && left.session_count == right.session_count
-        && left.detections == right.detections
+        // Dashboard queries only count sessions. Keep the separately loaded
+        // list and its derived indices together without cloning either.
+        std::mem::swap(&mut snapshot.sessions, &mut self.snapshot.sessions);
+        self.provider_model_ranking.take();
+        self.snapshot = snapshot;
+        changed
+    }
+
+    fn shows_sync_time(&self) -> bool {
+        self.active_page == DashboardPage::Overview
+            || (self.active_page == DashboardPage::Settings
+                && self.settings_section == SettingsSection::Data)
+    }
 }
 
 pub(crate) fn session_key(session: &SessionSummary) -> String {
@@ -1530,7 +1541,7 @@ mod tests {
     };
     use crate::limit_store::LimitStore;
     use crate::views::dashboard::DashboardPage;
-    use crate::views::sessions::SessionProviderFilter;
+    use crate::views::sessions::{SessionProviderFilter, SessionRangeFilter};
     use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
     use gpui::{
         AppContext, Context, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
@@ -1605,6 +1616,260 @@ mod tests {
         (view, cx)
     }
 
+    fn fill_rankings(snapshot: &mut UiSnapshot, count: usize) {
+        for index in 0..count {
+            let total_tokens = (count - index) as u64;
+            snapshot.projects.push(llmeter_storage::ProjectUsage {
+                project_name: format!("project-{index}"),
+                project_path: None,
+                total_tokens,
+                estimated_cost_usd: Some(0.25),
+                last_activity: None,
+            });
+            snapshot.models.push(ModelUsage {
+                provider: Provider::Codex,
+                model: format!("model-{index}"),
+                total_tokens,
+                estimated_cost_usd: Some(0.25),
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn rankings_render_only_visible_rows_and_keep_page_scrolling(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        cx.simulate_resize(gpui::size(px(980.0), px(640.0)));
+        view.update(cx, |view, _| {
+            fill_rankings(&mut view.snapshot, 100);
+            view.snapshot.models[1].total_tokens = 0;
+            view.snapshot.models[3].model = "MODEL-0".into();
+            view.snapshot.models[3].provider = Provider::Pi;
+        });
+        for (page, first_id, next_id, last_id) in [
+            (
+                DashboardPage::Providers,
+                "model-row-model-0",
+                "model-row-model-2",
+                "model-row-model-99",
+            ),
+            (
+                DashboardPage::Projects,
+                "project-row-project-0",
+                "project-row-project-1",
+                "project-row-project-99",
+            ),
+        ] {
+            view.update(cx, |view, cx| {
+                view.active_page = page;
+                cx.notify();
+            });
+            let draw = |cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, cx| window.draw(cx).clear(cx))
+            };
+            draw(cx);
+            let first = cx.debug_bounds(first_id).expect("first row");
+            let next = cx.debug_bounds(next_id).expect("next row");
+            assert!(next.origin.y >= first.bottom());
+            assert!(cx.debug_bounds(last_id).is_none(), "offscreen row rendered");
+            if page == DashboardPage::Providers {
+                assert!(
+                    cx.debug_bounds("model-row-model-1").is_none(),
+                    "zero-token row visible"
+                );
+                assert!(
+                    cx.debug_bounds("model-row-MODEL-0").is_none(),
+                    "same model listed twice across agents"
+                );
+            }
+            let position = point(px(660.0), px(380.0));
+            scroll(position, point(px(0.0), px(-12_000.0)), cx);
+            draw(cx);
+            assert!(cx.debug_bounds(first_id).is_none());
+            let last = cx.debug_bounds(last_id).expect("last row reachable");
+            assert!(last.bottom() <= px(640.0));
+            scroll(position, point(px(0.0), px(12_000.0)), cx);
+            draw(cx);
+            assert_eq!(cx.debug_bounds(first_id).unwrap(), first);
+        }
+    }
+
+    #[gpui::test]
+    #[ignore = "manual page performance guard; see README"]
+    fn page_scroll_frame_budget(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        cx.simulate_resize(gpui::size(px(980.0), px(640.0)));
+        view.update(cx, |view, _| {
+            fill_rankings(&mut view.snapshot, 1_000);
+            view.apply_sessions(Ok(fake_sessions(10_000)), None);
+        });
+        for page in [
+            DashboardPage::Projects,
+            DashboardPage::Providers,
+            DashboardPage::Sessions,
+        ] {
+            view.update(cx, |view, cx| {
+                view.active_page = page;
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let started = std::time::Instant::now();
+            for step in 0..60 {
+                let delta = if step < 30 { -48.0 } else { 48.0 };
+                scroll(point(px(600.0), px(450.0)), point(px(0.0), px(delta)), cx);
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+            let elapsed = started.elapsed();
+            eprintln!("{page:?}: 60 scroll steps (dispatch + draw): {elapsed:?}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(1),
+                "{page:?}: 60 scroll inputs exceeded the 1-second CPU frame budget"
+            );
+        }
+        let input = view.read_with(cx, |view, _| view.session_search.clone());
+        let started = std::time::Instant::now();
+        for query in [
+            "s",
+            "se",
+            "ses",
+            "sess",
+            "sessi",
+            "session",
+            "session-9",
+            "session-99",
+        ] {
+            cx.update(|window, cx| {
+                input.update(cx, |input, cx| input.set_value(query, window, cx));
+                window.draw(cx).clear(cx);
+            });
+        }
+        eprintln!("8 search edits + draw: {:?}", started.elapsed());
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.visible_session_indices(cx).len()),
+            111
+        );
+    }
+
+    #[gpui::test]
+    fn session_search_reuses_fields_until_the_results_change(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        let input = view.read_with(cx, |view, _| view.session_search.clone());
+        let set_query = |query: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                input.update(cx, |input, cx| input.set_value(query, window, cx));
+            });
+            view.read_with(cx, |view, cx| {
+                let actual = view.visible_session_indices(cx);
+                let expected = view
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| row.matches_query(query).then_some(i))
+                    .collect::<Vec<_>>();
+                assert_eq!(actual.as_ref(), &expected, "{query:?}");
+            });
+        };
+        for query in [
+            " Project 2 ",
+            "CLAUDE",
+            "opusSESSION",
+            "opus\0session",
+            "session-5",
+        ] {
+            set_query(query, cx);
+        }
+        view.update(cx, |view, _| {
+            view.apply_sessions(Ok(fake_sessions(3)), None);
+        });
+        set_query("session-5", cx);
+        set_query("", cx);
+    }
+
+    #[gpui::test]
+    fn session_query_finishes_without_waiting_for_collector_poll(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.set_session_provider(SessionProviderFilter::Provider(Provider::Codex), cx);
+            view.navigate(DashboardPage::Settings, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.snapshot.sessions.len()),
+            60
+        );
+        view.update(cx, |view, cx| view.navigate(DashboardPage::Sessions, cx));
+        cx.run_until_parked();
+        // No events in the underlying database, no simulated clock advance.
+        assert!(view.read_with(cx, |view, _| view.snapshot.sessions.is_empty()));
+    }
+
+    #[gpui::test]
+    fn session_refresh_bursts_deliver_in_flight_and_latest_results(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        cx.run_until_parked();
+        let db = view.read_with(cx, |view, _| view.collector.engine().database().clone());
+        db.insert_usage_events(&[indexed_usage()]).unwrap();
+        view.update(cx, |view, cx| {
+            view.session_range = SessionRangeFilter::Days7;
+            view.reload_filtered_sessions(cx);
+        });
+        // Finish the first read but leave its UI callback queued.
+        assert!(cx.dispatcher.tick(false));
+        assert!(cx.dispatcher.tick(true));
+        db.clear_usage_and_cursors().unwrap();
+        view.update(cx, |view, cx| {
+            for _ in 0..4 {
+                view.reload_filtered_sessions(cx);
+            }
+        });
+        let count = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.snapshot.sessions.len())
+        };
+        while count(cx) == 60 {
+            assert!(cx.dispatcher.tick(false), "pending query did not complete");
+        }
+        assert_eq!(
+            count(cx),
+            1,
+            "a refresh must not cancel an identical filter"
+        );
+        cx.run_until_parked();
+        assert_eq!(count(cx), 0, "the last refresh must not be lost");
+    }
+
+    #[gpui::test]
+    fn session_project_is_validated_even_when_results_are_unchanged(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        view.update(cx, |view, cx| {
+            view.session_provider = SessionProviderFilter::Provider(Provider::Claude);
+            let rows = view.snapshot.sessions.clone();
+            view.navigate(DashboardPage::Overview, cx);
+            view.set_session_project(Some("Codex-only project".into()), cx);
+            view.navigate(DashboardPage::Sessions, cx);
+            assert!(view.visible_session_indices(cx).is_empty());
+            assert!(view.apply_sessions(Ok(rows.clone()), None));
+            assert_eq!(view.session_project, None);
+            assert_eq!(view.visible_session_indices(cx).len(), rows.len());
+            view.set_session_project(Some("Project 1".into()), cx);
+            assert!(!view.apply_sessions(Ok(rows), None));
+            assert_eq!(view.session_project.as_deref(), Some("Project 1"));
+        });
+    }
+
+    #[gpui::test]
+    fn session_choices_follow_the_latest_query(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        view.update(cx, |view, _| {
+            assert_eq!(view.session_projects().len(), 60);
+            let mut session = fake_sessions(1).remove(0);
+            session.project_name = Some("new project".into());
+            view.apply_sessions(Ok(vec![session]), Some(vec![Provider::Claude]));
+            assert_eq!(view.session_providers(), &[Provider::Claude]);
+            assert_eq!(view.session_projects(), &["new project"]);
+        });
+    }
+
     /// Regression test: scrolling the session list must survive re-renders.
     /// Previously the virtual list created a fresh scroll handle on every
     /// render, so each wheel event re-rendered the view and snapped the list
@@ -1625,7 +1890,9 @@ mod tests {
             window.draw(cx).clear(cx);
         });
 
-        let offset = view.read_with(cx, |view, _| view.session_scroll.offset());
+        let offset = view.read_with(cx, |view, _| {
+            view.session_scroll.0.borrow().base_handle.offset()
+        });
         assert!(
             offset.y < px(0.0),
             "session list should be scrolled down, got offset {:?}",
@@ -1639,7 +1906,9 @@ mod tests {
             window.draw(cx).clear(cx);
         });
 
-        let offset = view.read_with(cx, |view, _| view.session_scroll.offset());
+        let offset = view.read_with(cx, |view, _| {
+            view.session_scroll.0.borrow().base_handle.offset()
+        });
         assert!(
             offset.y < first.y,
             "scroll position did not accumulate: {:?} after starting from {:?}",
@@ -1698,7 +1967,11 @@ mod tests {
         let (view, cx) = setup_sessions_page(cx);
 
         view.update(cx, |view, _| {
-            view.session_scroll.set_offset(point(px(0.0), px(-240.0)));
+            view.session_scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.0), px(-240.0)));
         });
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -1711,7 +1984,9 @@ mod tests {
             window.draw(cx).clear(cx);
         });
 
-        let offset = view.read_with(cx, |view, _| view.session_scroll.offset());
+        let offset = view.read_with(cx, |view, _| {
+            view.session_scroll.0.borrow().base_handle.offset()
+        });
         assert_eq!(
             offset,
             point(px(0.0), px(0.0)),
@@ -1735,10 +2010,8 @@ mod tests {
 
         view.update(cx, |view, _| {
             assert!(view.session_providers().is_empty());
-            view.snapshot.sessions = fake_sessions(3); // all Claude
-            // Production code bumps this whenever the session list is replaced.
-            view.sessions_data_revision = view.sessions_data_revision.wrapping_add(1);
-            assert_eq!(view.session_providers().as_slice(), &[Provider::Claude]);
+            view.apply_sessions(Ok(fake_sessions(3)), None); // all Claude
+            assert_eq!(view.session_providers(), &[Provider::Claude]);
         });
     }
 
@@ -1937,31 +2210,33 @@ mod tests {
         );
     }
 
+    fn indexed_usage() -> UsageEvent {
+        UsageEvent {
+            id: "indexed-usage".into(),
+            provider: Provider::Codex,
+            model: Some("gpt-5".into()),
+            session_id: Some("session-1".into()),
+            project_path: None,
+            project_name: None,
+            timestamp: Utc::now(),
+            input_tokens: 42,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 42,
+            reported_cost_usd: None,
+            estimated_cost_usd: None,
+            source_file: None,
+            source_event_id: None,
+            snapshot_scope: None,
+        }
+    }
+
     #[gpui::test]
     fn overview_first_frame_shows_already_indexed_usage(cx: &mut TestAppContext) {
         let database = Database::open_in_memory().unwrap();
-        database
-            .insert_usage_events(&[UsageEvent {
-                id: "indexed-usage".into(),
-                provider: Provider::Codex,
-                model: Some("gpt-5".into()),
-                session_id: Some("session-1".into()),
-                project_path: None,
-                project_name: None,
-                timestamp: Utc::now(),
-                input_tokens: 42,
-                cached_input_tokens: 0,
-                cache_creation_input_tokens: 0,
-                output_tokens: 0,
-                reasoning_tokens: 0,
-                total_tokens: 42,
-                reported_cost_usd: None,
-                estimated_cost_usd: None,
-                source_file: None,
-                source_event_id: None,
-                snapshot_scope: None,
-            }])
-            .unwrap();
+        database.insert_usage_events(&[indexed_usage()]).unwrap();
         let collector = Collector::new(database);
         cx.update(gpui_component::init);
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -2096,6 +2371,7 @@ mod tests {
     fn stale_snapshot_does_not_clobber_overview_period(cx: &mut TestAppContext) {
         let (view, cx) = setup_sessions_page(cx);
         view.update(cx, |view, cx| {
+            view.navigate(DashboardPage::Overview, cx);
             view.set_overview_period(OverviewPeriod::Week, cx);
             view.snapshot.overview_range.overview.total_tokens = 65_137_351;
             view.snapshot.today.total_tokens = 1;
@@ -2297,6 +2573,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn background_snapshot_redraws_only_visible_data(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        view.update(cx, |view, _| {
+            let apply = |view: &mut LLMeterView, snapshot, sync| {
+                view.apply_snapshot(SnapshotUpdate {
+                    snapshot: Some(snapshot),
+                    load_error: None,
+                    sync,
+                    refresh_session_count: true,
+                    period: view.overview_period,
+                    custom_range: view.overview_custom_range,
+                    generation: view.snapshot_generation,
+                    overview_generation: view.overview_generation,
+                })
+            };
+            for page in [
+                DashboardPage::Settings,
+                DashboardPage::Limits,
+                DashboardPage::Sessions,
+            ] {
+                view.active_page = page;
+                let mut next = view.snapshot.clone();
+                next.sessions.clear();
+                let total = next.seven_days.total_tokens + 1;
+                next.seven_days.total_tokens = total;
+                assert!(
+                    !apply(view, next.clone(), None),
+                    "unrelated redraw on {page:?}"
+                );
+                assert_eq!(view.snapshot.seven_days.total_tokens, total);
+                assert_eq!(view.snapshot.sessions.len(), 60);
+                next.today.total_tokens += 1;
+                assert!(apply(view, next, None), "sidebar must update on {page:?}");
+            }
+            view.active_page = DashboardPage::Settings;
+            let mut next = view.snapshot.clone();
+            next.sessions.clear();
+            let now = Utc::now();
+            assert!(!apply(view, next.clone(), Some((now, vec![]))));
+            assert!(apply(
+                view,
+                next.clone(),
+                Some((now, vec!["warning".into()]))
+            ));
+            view.settings_section = super::SettingsSection::Data;
+            assert!(apply(
+                view,
+                next,
+                Some((now + Duration::seconds(1), vec!["warning".into()]))
+            ));
+        });
+    }
+
+    #[gpui::test]
     fn settings_page_renders_both_sections(cx: &mut TestAppContext) {
         let (view, cx) = setup_sessions_page(cx);
 
@@ -2430,6 +2760,38 @@ mod tests {
         assert!(cx.debug_bounds("limit-updated-zcode").is_none());
     }
 
+    #[gpui::test]
+    fn limits_header_and_refresh_stay_fixed_while_cards_scroll(cx: &mut TestAppContext) {
+        let (view, cx) = setup_sessions_page(cx);
+        cx.simulate_resize(gpui::size(px(980.0), px(640.0)));
+        view.update(cx, |view, cx| {
+            view.active_page = DashboardPage::Limits;
+            view.limits.providers = crate::views::limits::LIMIT_PROVIDERS
+                .into_iter()
+                .map(|provider| {
+                    let mut limits = ProviderLimits::not_configured(provider, Utc::now());
+                    limits.configured = true;
+                    limits.windows.push(LimitWindow::new("five_hour", 40.0));
+                    limits
+                })
+                .collect();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let header = cx.debug_bounds("workspace-header").unwrap();
+        let refresh = cx.debug_bounds("refresh-limits").unwrap();
+        let viewport = cx.debug_bounds("main-scroll").unwrap();
+        let first = cx.debug_bounds("limit-card-claude").unwrap();
+        scroll(viewport.center(), point(px(0.0), px(-2_000.0)), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("limit-card-claude").unwrap().top() < first.top());
+        assert_eq!(cx.debug_bounds("workspace-header").unwrap(), header);
+        assert_eq!(cx.debug_bounds("refresh-limits").unwrap(), refresh);
+        assert_eq!(viewport.top(), header.bottom());
+    }
+
     fn setup_scrollable_overview(
         cx: &mut TestAppContext,
     ) -> (Entity<LLMeterView>, &mut gpui::VisualTestContext) {
@@ -2454,6 +2816,34 @@ mod tests {
             });
         }
         (view, cx)
+    }
+
+    #[gpui::test]
+    fn scrolling_keeps_header_corners_at_the_top_of_the_workspace(cx: &mut TestAppContext) {
+        let (_, cx) = setup_scrollable_overview(cx);
+        let viewport = cx.debug_bounds("main-scroll").unwrap();
+        let header = cx.debug_bounds("workspace-header").unwrap();
+        let initial = cx.debug_bounds("overview-summary").unwrap().top();
+        scroll(viewport.center(), point(px(0.0), px(-120.0)), cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let bounds = header.scale(window.scale_factor());
+            // GPUI splits rounded fills into strips. Inspect the strip painting
+            // the top edge, not the unrounded interior of the same fill.
+            let fill = window
+                .painted_quads()
+                .into_iter()
+                .find(|quad| {
+                    quad.bounds.size.width == bounds.size.width
+                        && quad.content_mask.bounds.contains(&bounds.origin)
+                })
+                .expect("header background");
+            assert_eq!(fill.bounds.origin, bounds.origin);
+            assert!(fill.corner_radii.top_left.as_f32() > 0.0);
+            assert_eq!(fill.corner_radii.top_right, fill.corner_radii.top_left);
+        });
+        assert_eq!(cx.debug_bounds("workspace-header").unwrap(), header);
+        assert!(cx.debug_bounds("overview-summary").unwrap().top() < initial);
     }
 
     #[gpui::test]

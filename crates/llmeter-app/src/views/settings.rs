@@ -16,7 +16,10 @@ use crate::{
     app::{LLMeterView, ThemePreference},
     currency::DisplayCurrency,
     i18n::LocalePreference,
-    views::{dashboard::workspace_header, palette::Palette},
+    views::{
+        dashboard::{WorkspacePage, workspace_header},
+        palette::Palette,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,43 +56,33 @@ impl SettingsSection {
     }
 }
 
-pub(crate) fn settings_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl IntoElement {
+pub(crate) fn settings_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> WorkspacePage {
     let section = view.settings_section;
     let p = Palette::from_app(cx);
 
-    v_flex()
-        .size_full()
-        .child(workspace_header(
-            t!("settings.title").to_string(),
-            None,
-            None,
-            p,
-        ))
-        .child(
-            h_flex()
-                .flex_1()
-                .min_h(px(0.0))
-                .items_start()
-                .px_6()
-                .py_5()
-                .gap_8()
-                .child(section_nav(section, p, cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(match section {
-                            SettingsSection::Appearance => {
-                                appearance_card(view, p, cx).into_any_element()
-                            }
-                            SettingsSection::General => {
-                                general_card(view, p, cx).into_any_element()
-                            }
-                            SettingsSection::Data => data_card(view, p, cx).into_any_element(),
-                        })
-                        .child(footer(view, p)),
-                ),
-        )
+    WorkspacePage {
+        header: workspace_header(t!("settings.title").to_string(), None, None, p),
+        body: h_flex()
+            .w_full()
+            .items_start()
+            .px_6()
+            .py_5()
+            .gap_8()
+            .child(section_nav(section, p, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(match section {
+                        SettingsSection::Appearance => {
+                            appearance_card(view, p, cx).into_any_element()
+                        }
+                        SettingsSection::General => general_card(view, p, cx).into_any_element(),
+                        SettingsSection::Data => data_card(view, p, cx).into_any_element(),
+                    })
+                    .child(footer(view, p)),
+            ),
+    }
 }
 
 fn section_nav(

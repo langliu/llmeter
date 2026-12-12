@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, FontWeight, HighlightStyle, Image,
     ImageFormat, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit,
     ParentElement, Render, ScrollHandle, SharedString, StyledImage, Window, WindowBounds,
-    WindowOptions, deferred, div, img, list, prelude::*, px, rems, size,
+    WindowOptions, deferred, div, img, list, prelude::*, px, rems, size, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
@@ -21,7 +21,7 @@ use gpui_component::{
     scroll::Scrollbar,
     sheet::Sheet,
     text::{TextView, TextViewStyle},
-    v_flex, v_virtual_list,
+    v_flex,
 };
 use llmeter_collector::{SessionTranscript, TranscriptMessage, TranscriptPhase, TranscriptRole};
 use llmeter_core::Provider;
@@ -30,7 +30,11 @@ use rust_i18n::t;
 
 use crate::{
     app::LLMeterView,
-    views::{dashboard::workspace_header, palette::Palette, provider_brand::provider_logo},
+    views::{
+        dashboard::{WorkspacePage, workspace_header},
+        palette::Palette,
+        provider_brand::provider_logo,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,10 +59,6 @@ impl SessionProviderFilter {
         }
     }
 }
-
-/// Fixed height estimate for every session row; the virtual list is sized
-/// from a shared cached vector instead of a per-frame allocation.
-pub(crate) const SESSION_ROW_HEIGHT: f32 = 78.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SessionRangeFilter {
@@ -94,16 +94,11 @@ impl SessionRangeFilter {
     }
 }
 
-pub(crate) fn sessions_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl IntoElement {
+pub(crate) fn sessions_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> WorkspacePage {
     let p = Palette::from_app(cx);
     let session_indices = view.visible_session_indices(cx);
     let visible_count = session_indices.len();
     let total_count = view.snapshot.sessions.len();
-    let providers = view.session_providers();
-    let projects = view.session_projects();
-    let project_open = view.session_project_open;
-    let provider_open = view.session_provider_open;
-    let selected_project = view.session_project.clone();
 
     let rows: AnyElement = if session_indices.is_empty() {
         div()
@@ -111,12 +106,12 @@ pub(crate) fn sessions_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
             .child(empty_state(t!("sessions.empty").to_string(), p))
             .into_any_element()
     } else {
-        let item_sizes = view.session_row_sizes(cx);
-        v_virtual_list(
-            cx.entity().clone(),
+        // Rows have a fixed height. A variable-height list has to build and
+        // compare a size vector for every change to the filtered results.
+        uniform_list(
             "session-items",
-            item_sizes,
-            move |view, visible_range, _, cx| {
+            visible_count,
+            cx.processor(move |view, visible_range: std::ops::Range<usize>, _, cx| {
                 visible_range
                     .filter_map(|position| {
                         let session_index = *session_indices.get(position)?;
@@ -125,16 +120,15 @@ pub(crate) fn sessions_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
                         Some(session_row(view, session, copied, position == 0, p, cx))
                     })
                     .collect()
-            },
+            }),
         )
         .track_scroll(&view.session_scroll)
         .size_full()
         .into_any_element()
     };
 
-    v_flex()
-        .size_full()
-        .child(workspace_header(
+    WorkspacePage {
+        header: workspace_header(
             t!("sessions.title").to_string(),
             Some(t!("sessions.subtitle").to_string()),
             Some(
@@ -147,63 +141,48 @@ pub(crate) fn sessions_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -
                     .into_any_element(),
             ),
             p,
-        ))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_h(px(0.0))
-                .px_6()
-                .pt_4()
-                .pb_4()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .flex_wrap()
-                        .items_center()
-                        .child(provider_filter(
-                            view.session_provider,
-                            &providers,
-                            provider_open,
-                            p,
-                            cx,
-                        ))
-                        .child(range_filter(view.session_range, cx))
-                        .child(project_filter(
-                            selected_project.as_deref(),
-                            &projects,
-                            project_open,
-                            p,
-                            cx,
-                        ))
-                        .child(
-                            div().flex_1().min_w(px(180.0)).child(
-                                Input::new(&view.session_search).cleanable(true).prefix(
-                                    Icon::new(IconName::Search)
-                                        .text_color(p.muted_foreground)
-                                        .with_size(px(14.)),
-                                ),
+        ),
+        body: v_flex()
+            .size_full()
+            .px_6()
+            .pt_4()
+            .pb_4()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(provider_filter(view, p, cx))
+                    .child(range_filter(view.session_range, cx))
+                    .child(project_filter(view, p, cx))
+                    .child(
+                        div().flex_1().min_w(px(180.0)).child(
+                            Input::new(&view.session_search).cleanable(true).prefix(
+                                Icon::new(IconName::Search)
+                                    .text_color(p.muted_foreground)
+                                    .with_size(px(14.)),
                             ),
                         ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .mt_3p5()
-                        .overflow_hidden()
-                        .child(rows),
-                ),
-        )
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .mt_3p5()
+                    .overflow_hidden()
+                    .child(rows),
+            ),
+    }
 }
 
 fn provider_filter(
-    selected: SessionProviderFilter,
-    available_providers: &[Provider],
-    open: bool,
+    view: &LLMeterView,
     p: Palette,
     cx: &mut Context<LLMeterView>,
 ) -> impl IntoElement {
+    let selected = view.session_provider;
     v_flex()
         .relative()
         .child(
@@ -213,7 +192,8 @@ fn provider_filter(
                 .compact()
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_session_providers(cx))),
         )
-        .when(open, |this| {
+        .when(view.session_provider_open, |this| {
+            let available_providers = view.session_providers();
             let mut menu = v_flex()
                 .absolute()
                 .top_full()
@@ -312,12 +292,11 @@ fn range_filter(selected: SessionRangeFilter, cx: &mut Context<LLMeterView>) -> 
 }
 
 fn project_filter(
-    selected: Option<&str>,
-    projects: &[String],
-    open: bool,
+    view: &LLMeterView,
     p: Palette,
     cx: &mut Context<LLMeterView>,
 ) -> impl IntoElement {
+    let selected = view.session_project.as_deref();
     let label = selected
         .map(str::to_owned)
         .unwrap_or_else(|| t!("sessions.all_projects").to_string());
@@ -326,11 +305,11 @@ fn project_filter(
         .child(
             Button::new("session-project-filter")
                 .icon(IconName::Folder)
-                .label(label.clone())
+                .label(label)
                 .compact()
                 .on_click(cx.listener(|view, _, _, cx| view.toggle_session_projects(cx))),
         )
-        .when(open, |this| {
+        .when(view.session_project_open, |this| {
             let mut menu = v_flex()
                 .absolute()
                 .top_full()
@@ -357,7 +336,7 @@ fn project_filter(
                     None,
                     cx,
                 ));
-            for project in projects.iter().take(24) {
+            for project in view.session_projects().iter().take(24) {
                 menu = menu.child(project_menu_item(
                     project,
                     selected == Some(project.as_str()),

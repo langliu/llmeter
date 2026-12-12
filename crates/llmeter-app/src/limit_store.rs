@@ -6,11 +6,11 @@
 //! mirrors the snapshot it needs and subscribes to [`LimitStoreEvent`].
 
 use std::collections::HashMap;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use gpui::{App, Context, EventEmitter, SystemNotification};
+use futures_channel::oneshot;
+use gpui::{App, Context, EventEmitter, SystemNotification, Task};
 use llmeter_collector::LimitCollector;
 use llmeter_core::{LimitWindow, LimitsSnapshot, Provider, ProviderLimits};
 use llmeter_storage::Database;
@@ -28,8 +28,6 @@ const PAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Usage at or above this share of a window counts as "nearly used up".
 const NEAR_LIMIT_PERCENT: f64 = 80.0;
-
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub(crate) enum LimitUpdate {
@@ -177,8 +175,7 @@ fn detect_alerts(
 
 pub struct LimitStore {
     collector: LimitCollector,
-    sender: mpsc::Sender<LimitUpdate>,
-    receiver: mpsc::Receiver<LimitUpdate>,
+    refresh_timer: Option<Task<()>>,
     snapshot: LimitsSnapshot,
     refreshing: bool,
     started_at: Option<Instant>,
@@ -199,11 +196,9 @@ impl LimitStore {
             crate::shell::setting_flag(&database, crate::shell::MENU_BAR_SETTING);
         let collector = LimitCollector::new(database);
         let snapshot = collector.cached_snapshot();
-        let (sender, receiver) = mpsc::channel();
-        let store = Self {
+        let mut store = Self {
             collector,
-            sender,
-            receiver,
+            refresh_timer: None,
             snapshot,
             refreshing: false,
             started_at: None,
@@ -213,26 +208,7 @@ impl LimitStore {
             alerts_enabled,
             phases: HashMap::new(),
         };
-        if !cfg!(test) {
-            // The store outlives windows, so it drains refresh results and
-            // keeps the background cadence on its own.
-            cx.spawn(async move |this, cx| {
-                loop {
-                    if this
-                        .update(cx, |store, cx| {
-                            if store.poll(cx) {
-                                cx.emit(LimitStoreEvent::Updated);
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    cx.background_executor().timer(POLL_INTERVAL).await;
-                }
-            })
-            .detach();
-        }
+        store.schedule_refresh(cx);
         store
     }
 
@@ -254,8 +230,7 @@ impl LimitStore {
             return;
         }
         self.started_at = Some(Instant::now());
-        self.start(LimitRefresh::All);
-        cx.emit(LimitStoreEvent::Updated);
+        self.start(LimitRefresh::All, cx);
     }
 
     /// Re-reads ZCode with Keychain access allowed to prompt.
@@ -263,8 +238,7 @@ impl LimitStore {
         if self.refreshing {
             return;
         }
-        self.start(LimitRefresh::ConnectZcode);
-        cx.emit(LimitStoreEvent::Updated);
+        self.start(LimitRefresh::ConnectZcode, cx);
     }
 
     /// Called when the Limits page becomes visible; mirrors the old behavior
@@ -276,22 +250,28 @@ impl LimitStore {
         self.page_visible = visible;
         if visible {
             self.refresh(cx);
+        } else {
+            self.schedule_refresh(cx);
         }
     }
 
-    pub(crate) fn set_background_refresh(&mut self, enabled: bool) {
-        self.background_refresh = enabled;
+    pub(crate) fn set_background_refresh(&mut self, enabled: bool, cx: &Context<Self>) {
+        if self.background_refresh != enabled {
+            self.background_refresh = enabled;
+            self.schedule_refresh(cx);
+        }
     }
 
     pub(crate) fn set_alerts_enabled(&mut self, enabled: bool) {
         self.alerts_enabled = enabled;
     }
 
-    fn start(&mut self, refresh: LimitRefresh) {
-        self.refreshing = true;
+    fn start(&mut self, refresh: LimitRefresh, cx: &mut Context<Self>) {
+        // Blocking provider I/O stays off GPUI's executor. The one-shot wakes
+        // the UI as soon as the worker finishes, including on worker failure.
         let collector = self.collector.clone();
-        let sender = self.sender.clone();
-        if std::thread::Builder::new()
+        let (sender, receiver) = oneshot::channel();
+        if let Err(error) = std::thread::Builder::new()
             .name("llmeter-limit-refresh".into())
             .spawn(move || {
                 let update = match refresh {
@@ -300,43 +280,68 @@ impl LimitStore {
                 };
                 let _ = sender.send(update);
             })
-            .is_err()
         {
-            self.refreshing = false;
+            tracing::warn!(%error, "could not start limit refresh");
+            self.schedule_refresh(cx);
+            return;
         }
+        self.await_refresh(receiver, cx);
     }
 
-    /// Applies finished refreshes and keeps the cadence. Returns whether the
-    /// snapshot or refresh state changed.
-    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut changed = false;
-        while let Ok(update) = self.receiver.try_recv() {
-            if self.apply(update, cx) {
-                changed = true;
+    fn await_refresh(&mut self, receiver: oneshot::Receiver<LimitUpdate>, cx: &mut Context<Self>) {
+        self.refresh_timer = None;
+        self.refreshing = true;
+        cx.emit(LimitStoreEvent::Updated);
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |store, cx| {
+                match result {
+                    Ok(update) => store.apply(update, cx),
+                    Err(_) => {
+                        store.refreshing = false;
+                        cx.emit(LimitStoreEvent::Updated);
+                    }
+                }
+                store.schedule_refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Only wake for the next deadline. Replacing the task cancels the old
+    /// timer when navigation or a settings change switches the cadence.
+    fn schedule_refresh(&mut self, cx: &Context<Self>) {
+        self.refresh_timer = None;
+        let Some(delay) = self.refresh_delay(Instant::now()) else {
+            return;
+        };
+        if cfg!(test) {
+            // Never contact real providers from a UI test.
+            return;
+        }
+        self.refresh_timer = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
             }
-        }
-        if !cfg!(test)
-            && !self.refreshing
-            && (self.page_visible || self.background_refresh)
-            && self
-                .started_at
-                .is_none_or(|started| started.elapsed() >= self.refresh_interval())
-        {
-            self.refresh(cx);
-            changed = true;
-        }
-        changed
+            let _ = this.update(cx, |store, cx| store.refresh(cx));
+        }));
     }
 
-    fn refresh_interval(&self) -> Duration {
-        if self.page_visible {
+    fn refresh_delay(&self, now: Instant) -> Option<Duration> {
+        if self.refreshing || !(self.page_visible || self.background_refresh) {
+            return None;
+        }
+        let interval = if self.page_visible {
             PAGE_REFRESH_INTERVAL
         } else {
             BACKGROUND_REFRESH_INTERVAL
-        }
+        };
+        Some(self.started_at.map_or(Duration::ZERO, |start| {
+            interval.saturating_sub(now.duration_since(start))
+        }))
     }
 
-    pub(crate) fn apply(&mut self, update: LimitUpdate, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn apply(&mut self, update: LimitUpdate, cx: &mut Context<Self>) {
         match update {
             LimitUpdate::All(snapshot) => self.snapshot = snapshot,
             LimitUpdate::Zcode(limits) => match self
@@ -363,7 +368,6 @@ impl LimitStore {
             }
             cx.emit(LimitStoreEvent::Alerts(alerts));
         }
-        true
     }
 }
 
@@ -452,9 +456,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn store_mirrors_updates_and_only_alerts_when_enabled(cx: &mut TestAppContext) {
-        let database = Database::open_in_memory().expect("in-memory database");
-        let store = cx.new(|cx| LimitStore::new(database, cx));
+    fn refresh_delay_tracks_visibility_and_time_since_start(cx: &mut TestAppContext) {
+        let store = cx.new(|cx| LimitStore::new(Database::open_in_memory().unwrap(), cx));
+        store.update(cx, |store, cx| {
+            let start = Instant::now();
+            assert_eq!(store.refresh_delay(start), Some(Duration::ZERO));
+            store.started_at = Some(start);
+            let now = start + Duration::from_secs(30);
+            assert_eq!(store.refresh_delay(now), Some(Duration::from_secs(570)));
+            store.set_background_refresh(false, cx);
+            assert_eq!(store.refresh_delay(now), None);
+            store.page_visible = true;
+            assert_eq!(store.refresh_delay(now), Some(Duration::from_secs(270)));
+            assert_eq!(
+                store.refresh_delay(start + PAGE_REFRESH_INTERVAL),
+                Some(Duration::ZERO)
+            );
+            store.refreshing = true;
+            assert_eq!(store.refresh_delay(now), None);
+        });
+    }
+
+    fn recording_store(
+        cx: &mut TestAppContext,
+    ) -> (gpui::Entity<LimitStore>, gpui::Entity<Recorder>) {
+        let store = cx.new(|cx| LimitStore::new(Database::open_in_memory().unwrap(), cx));
         let recorder = cx.new(|_| Recorder::default());
         cx.update(|cx| {
             cx.subscribe(&store, {
@@ -466,6 +492,39 @@ mod tests {
             .detach()
         });
 
+        (store, recorder)
+    }
+
+    #[gpui::test]
+    fn refresh_wakes_once_per_transition_without_polling(cx: &mut TestAppContext) {
+        let (store, recorder) = recording_store(cx);
+        let (tx, rx) = oneshot::channel();
+        store.update(cx, |store, cx| store.await_refresh(rx, cx));
+        assert!(cx.update(|cx| store.read(cx).refreshing()));
+        tx.send(LimitUpdate::All(live(&[("five_hour", 10.0, None)])))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!store.read(cx).refreshing());
+            assert_eq!(store.read(cx).snapshot().providers.len(), 1);
+            assert_eq!(recorder.read(cx).events, vec![LimitStoreEvent::Updated; 2]);
+        });
+
+        // A cancelled worker must not leave the controls disabled.
+        let (tx, rx) = oneshot::channel();
+        store.update(cx, |store, cx| store.await_refresh(rx, cx));
+        drop(tx);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!store.read(cx).refreshing());
+            assert_eq!(store.read(cx).snapshot().providers.len(), 1);
+            assert_eq!(recorder.read(cx).events, vec![LimitStoreEvent::Updated; 4]);
+        });
+    }
+
+    #[gpui::test]
+    fn store_mirrors_updates_and_only_alerts_when_enabled(cx: &mut TestAppContext) {
+        let (store, recorder) = recording_store(cx);
         let now = Utc::now();
         let reset_at = now + ChronoDuration::hours(1);
         store.update(cx, |store, cx| {

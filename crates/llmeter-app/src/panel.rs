@@ -24,7 +24,7 @@ use llmeter_storage::{
 use rust_i18n::t;
 
 use crate::currency::{DisplayCurrency, format_amount};
-use crate::limit_store::LimitStore;
+use crate::limit_store::{LimitStore, LimitStoreEvent};
 use crate::menu_bar::{compact_tokens, compact_window_label};
 use crate::state::local_midnight;
 use crate::views::dashboard::{
@@ -451,9 +451,11 @@ impl MenuBarPanel {
             (store.snapshot().clone(), store.refreshing())
         });
         let prepared_resets = prepare_reset_cards(&limits, Utc::now());
-        let _subscription = cx.subscribe(&limit_store, |this, store, _, cx| {
-            this.sync_limits(store.read(cx));
-            cx.notify();
+        let _subscription = cx.subscribe(&limit_store, |this, store, event, cx| {
+            if matches!(event, LimitStoreEvent::Updated) {
+                this.sync_limits(store.read(cx));
+                cx.notify();
+            }
         });
         // The panel closes as soon as it stops being the key window: a click
         // elsewhere, another app coming to the front, or Escape.
@@ -503,9 +505,11 @@ impl MenuBarPanel {
     }
 
     fn sync_limits(&mut self, store: &LimitStore) {
-        self.limits = store.snapshot().clone();
         self.limits_refreshing = store.refreshing();
-        self.prepared_resets = prepare_reset_cards(&self.limits, Utc::now());
+        if !self.limits_refreshing {
+            self.limits.clone_from(store.snapshot());
+            self.prepared_resets = prepare_reset_cards(&self.limits, Utc::now());
+        }
     }
 
     fn ensure_derived(&mut self, today: NaiveDate) {

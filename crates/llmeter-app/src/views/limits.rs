@@ -9,7 +9,11 @@ use rust_i18n::t;
 
 use crate::{
     app::LLMeterView,
-    views::{dashboard::workspace_header, palette::Palette, provider_brand::provider_logo},
+    views::{
+        dashboard::{WorkspacePage, workspace_header},
+        palette::Palette,
+        provider_brand::provider_logo,
+    },
 };
 
 pub(crate) const LIMIT_PROVIDERS: [Provider; 8] = [
@@ -43,7 +47,7 @@ fn needs_zcode_connection(limits: &ProviderLimits) -> bool {
     limits.provider == Provider::ZCode && limits.authorization_required
 }
 
-pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl IntoElement {
+pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> WorkspacePage {
     let p = Palette::from_app(cx);
     let now = Utc::now();
     let visible = visible_limit_providers(&view.limits).collect::<Vec<_>>();
@@ -67,13 +71,13 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
         t!("limits.refresh").to_string()
     };
 
-    v_flex()
-        .w_full()
-        .child(workspace_header(
+    WorkspacePage {
+        header: workspace_header(
             t!("limits.title").to_string(),
             Some(t!("limits.subtitle").to_string()),
             Some(
                 Button::new("refresh-limits")
+                    .debug_selector(|| "refresh-limits".into())
                     .outline()
                     .icon(IconName::RefreshCw)
                     .loading(view.limits_refreshing)
@@ -83,38 +87,37 @@ pub(crate) fn limits_page(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> 
                     .into_any_element(),
             ),
             p,
-        ))
-        .child(
-            v_flex()
-                .w_full()
-                .px_6()
-                .py_5()
-                .gap_4()
-                .children(cards)
-                // While a refresh is running a blank list means "waiting",
-                // not "nothing found"; hold the hint until the check settles.
-                .when(all_hidden && !view.limits_refreshing, |this| {
-                    this.child(empty_limits_card(p, cx))
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .pt_1()
-                        .child(
-                            Icon::new(IconName::Info)
-                                .size(px(13.0))
-                                .flex_shrink_0()
-                                .text_color(p.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .child(t!("limits.privacy_note")),
-                        ),
-                ),
-        )
+        ),
+        body: v_flex()
+            .w_full()
+            .px_6()
+            .py_5()
+            .gap_4()
+            .children(cards)
+            // While a refresh is running a blank list means "waiting",
+            // not "nothing found"; hold the hint until the check settles.
+            .when(all_hidden && !view.limits_refreshing, |this| {
+                this.child(empty_limits_card(p, cx))
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        Icon::new(IconName::Info)
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(p.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(t!("limits.privacy_note")),
+                    ),
+            ),
+    }
 }
 
 fn empty_limits_card(p: Palette, cx: &mut Context<LLMeterView>) -> impl IntoElement {

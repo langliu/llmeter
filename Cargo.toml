@@ -31,6 +31,7 @@ blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 dirs = "7"
+futures-channel = "0.3"
 # GPUI is published as the `gpui-pre-*` crates; gpui-component pins the exact
 # snapshot it was built against, so keep the same exact requirement here and
 # upgrade all GPUI crates together with gpui-component. Disabling the platform

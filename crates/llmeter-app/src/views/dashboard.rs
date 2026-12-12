@@ -72,27 +72,26 @@ impl DashboardPage {
     }
 }
 
+const WORKSPACE_RADIUS: f32 = 14.0;
+
+/// Only the body scrolls. The header and its controls stay outside the scroll mask.
+pub(crate) struct WorkspacePage {
+    pub header: gpui::Div,
+    pub body: gpui::Div,
+}
+
 pub fn dashboard(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl IntoElement {
     let snapshot = &view.snapshot;
     let active_page = view.active_page;
     let p = Palette::from_app(cx);
 
-    let content = match active_page {
+    let page = match active_page {
         DashboardPage::Overview => overview_page(view, snapshot, p, cx),
-        DashboardPage::Sessions => div()
-            .size_full()
-            .child(sessions_page(view, cx))
-            .into_any_element(),
-        DashboardPage::Limits => div()
-            .w_full()
-            .child(limits_page(view, cx))
-            .into_any_element(),
-        DashboardPage::Providers => providers_page(view, snapshot, p),
-        DashboardPage::Projects => projects_page(view, snapshot, p),
-        DashboardPage::Settings => div()
-            .size_full()
-            .child(settings_page(view, cx))
-            .into_any_element(),
+        DashboardPage::Sessions => sessions_page(view, cx),
+        DashboardPage::Limits => limits_page(view, cx),
+        DashboardPage::Providers => providers_page(view, p, cx),
+        DashboardPage::Projects => projects_page(snapshot, p, cx),
+        DashboardPage::Settings => settings_page(view, cx),
     };
 
     let shell_bg = cx.theme().sidebar;
@@ -107,16 +106,18 @@ pub fn dashboard(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl Into
                 .flex()
                 .flex_col()
                 .size_full()
-                .rounded(px(14.0))
+                .rounded(px(WORKSPACE_RADIUS))
                 .border_1()
                 .border_color(p.border.opacity(if p.is_dark { 0.85 } else { 0.95 }))
                 .bg(p.background)
                 .text_color(p.foreground)
                 .when(!p.is_dark, |this| this.shadow_sm())
                 .overflow_hidden()
+                .child(page.header)
                 .child(
                     div()
                         .id("main-scroll")
+                        .debug_selector(|| "main-scroll".into())
                         .w_full()
                         .flex_1()
                         .min_h(px(0.0))
@@ -125,7 +126,7 @@ pub fn dashboard(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl Into
                             view.heatmap
                                 .update(cx, |heatmap, cx| heatmap.clear_hover(cx));
                         }))
-                        .child(content),
+                        .child(page.body),
                 ),
         );
 
@@ -147,7 +148,59 @@ pub fn dashboard(view: &LLMeterView, cx: &mut Context<LLMeterView>) -> impl Into
         )
 }
 
-fn providers_page(view: &LLMeterView, snapshot: &UiSnapshot, p: Palette) -> gpui::AnyElement {
+/// Keep the ranking in the page's scroll container (including the status
+/// panel below it). Reserve its full height but lay out only the rows inside
+/// the current clip. A nested scrolling list would trap the wheel here.
+fn ranking_rows(
+    count: usize,
+    row_rems: f32,
+    gap_rems: f32,
+    render: impl FnOnce(std::ops::Range<usize>, &gpui::App) -> Vec<gpui::Div> + 'static,
+) -> AnyElement {
+    let stride = row_rems + gap_rems;
+    canvas(
+        move |bounds, window, cx| {
+            let clip = window.content_mask().bounds;
+            let step = window.rem_size() * stride;
+            let first = ((clip.top() - bounds.top()) / step).floor() as usize;
+            let end = (((clip.bottom() - bounds.top()) / step).ceil() as usize).min(count);
+            if first >= end {
+                return None;
+            }
+            let mut rows = v_flex()
+                .w_full()
+                .gap(gpui::rems(gap_rems))
+                .children(
+                    render(first..end, cx)
+                        .into_iter()
+                        .map(|row| row.h(gpui::rems(row_rems))),
+                )
+                .into_any_element();
+            rows.prepaint_as_root(
+                point(bounds.left(), bounds.top() + step * first as f32),
+                size(
+                    gpui::AvailableSpace::Definite(bounds.size.width),
+                    gpui::AvailableSpace::MinContent,
+                ),
+                window,
+                cx,
+            );
+            Some(rows)
+        },
+        |_, rows, window, cx| {
+            if let Some(mut rows) = rows {
+                rows.paint(window, cx);
+            }
+        },
+    )
+    .w_full()
+    .flex_shrink_0()
+    .h(gpui::rems(count as f32 * stride - gap_rems))
+    .into_any_element()
+}
+
+fn providers_page(view: &LLMeterView, p: Palette, cx: &Context<LLMeterView>) -> WorkspacePage {
+    let snapshot = &view.snapshot;
     let mut provider_rows = div().flex().flex_col().gap_2();
     for provider in &snapshot.providers {
         provider_rows = provider_rows.child(provider_row(provider, view, p));
@@ -156,77 +209,82 @@ fn providers_page(view: &LLMeterView, snapshot: &UiSnapshot, p: Palette) -> gpui
         provider_rows = provider_rows.child(empty_state(t!("overview.no_usage").to_string(), p));
     }
 
-    // Models whose every event recorded zero tokens carry no signal in this
-    // ranking; showing them only pads the list below the models actually used.
-    // Merge the same model across different agents (case-insensitively) into a
-    // single row so multi-agent usage is ranked by combined tokens.
-    let models_with_usage = aggregate_model_usage(&snapshot.models);
-    let mut model_rows = div().flex().flex_col().gap_2();
-    for model in &models_with_usage {
-        model_rows = model_rows.child(model_row(model, view, p));
-    }
-    if models_with_usage.is_empty() {
-        model_rows = model_rows.child(empty_state(t!("overview.models_pending").to_string(), p));
-    }
+    // Merge aliases across agents once per snapshot, not on every scroll tick.
+    let models = view
+        .provider_model_ranking
+        .get_or_init(|| aggregate_model_usage(&snapshot.models).into());
+    let model_rows = if models.is_empty() {
+        empty_state(t!("overview.models_pending").to_string(), p).into_any_element()
+    } else {
+        let models = Rc::clone(models);
+        let entity = cx.entity();
+        ranking_rows(models.len(), 4.5, 0.5, move |range, cx| {
+            let view = entity.read(cx);
+            models[range]
+                .iter()
+                .map(|model| model_row(model, view, p))
+                .collect()
+        })
+    };
 
-    v_flex()
-        .w_full()
-        .child(workspace_header(
+    WorkspacePage {
+        header: workspace_header(
             t!("providers.title").to_string(),
             Some(t!("providers.subtitle").to_string()),
             None,
             p,
-        ))
-        .child(
-            v_flex()
-                .w_full()
-                .gap_4()
-                .px_6()
-                .py_5()
-                .child(
-                    div()
-                        .flex()
-                        .gap_4()
-                        .child(panel(
-                            t!("providers.usage_30").to_string(),
-                            provider_rows,
-                            p,
-                        ))
-                        .child(panel(t!("providers.model_30").to_string(), model_rows, p)),
-                )
-                .child(panel(
-                    t!("providers.status").to_string(),
-                    provider_statuses(snapshot, p),
-                    p,
-                )),
-        )
-        .into_any_element()
+        ),
+        body: v_flex()
+            .w_full()
+            .gap_4()
+            .px_6()
+            .py_5()
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(panel(
+                        t!("providers.usage_30").to_string(),
+                        provider_rows,
+                        p,
+                    ))
+                    .child(panel(t!("providers.model_30").to_string(), model_rows, p)),
+            )
+            .child(panel(
+                t!("providers.status").to_string(),
+                provider_statuses(snapshot, p),
+                p,
+            )),
+    }
 }
 
-fn projects_page(view: &LLMeterView, snapshot: &UiSnapshot, p: Palette) -> gpui::AnyElement {
-    let mut project_rows = div().flex().flex_col();
-    for project in &snapshot.projects {
-        project_rows = project_rows.child(project_row(project, view, p));
-    }
-    if snapshot.projects.is_empty() {
-        project_rows =
-            project_rows.child(empty_state(t!("overview.projects_pending").to_string(), p));
-    }
+fn projects_page(snapshot: &UiSnapshot, p: Palette, cx: &Context<LLMeterView>) -> WorkspacePage {
+    let project_rows = if snapshot.projects.is_empty() {
+        empty_state(t!("overview.projects_pending").to_string(), p).into_any_element()
+    } else {
+        let entity = cx.entity();
+        ranking_rows(snapshot.projects.len(), 3.0, 0.0, move |range, cx| {
+            let view = entity.read(cx);
+            view.snapshot.projects[range]
+                .iter()
+                .map(|project| project_row(project, view, p))
+                .collect()
+        })
+    };
 
-    v_flex()
-        .w_full()
-        .child(workspace_header(
+    WorkspacePage {
+        header: workspace_header(
             t!("projects.title").to_string(),
             Some(t!("projects.subtitle").to_string()),
             None,
             p,
-        ))
-        .child(v_flex().w_full().px_6().py_5().child(panel(
+        ),
+        body: v_flex().w_full().px_6().py_5().child(panel(
             t!("projects.usage_30").to_string(),
             project_rows,
             p,
-        )))
-        .into_any_element()
+        )),
+    }
 }
 
 fn overview_page(
@@ -234,38 +292,35 @@ fn overview_page(
     snapshot: &UiSnapshot,
     p: Palette,
     cx: &mut Context<LLMeterView>,
-) -> gpui::AnyElement {
+) -> WorkspacePage {
     if snapshot.today_start.is_none() {
-        return v_flex()
-            .w_full()
-            .child(workspace_header(
+        return WorkspacePage {
+            header: workspace_header(
                 t!("nav.overview").to_string(),
                 Some(t!("overview.subtitle").to_string()),
                 None,
                 p,
-            ))
-            .child(
-                v_flex().w_full().px_6().py_5().child(
-                    surface_card(p).child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(empty_state(t!("overview.load_failed").to_string(), p))
-                            .child(
-                                Button::new("overview-retry")
-                                    .debug_selector(|| "overview-retry-control".into())
-                                    .outline()
-                                    .label(t!("overview.retry").to_string())
-                                    .disabled(view.snapshot_refreshing())
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.reload_snapshot(None);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+            ),
+            body: v_flex().w_full().px_6().py_5().child(
+                surface_card(p).child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(empty_state(t!("overview.load_failed").to_string(), p))
+                        .child(
+                            Button::new("overview-retry")
+                                .debug_selector(|| "overview-retry-control".into())
+                                .outline()
+                                .label(t!("overview.retry").to_string())
+                                .disabled(view.snapshot_refreshing())
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.reload_snapshot(None);
+                                    cx.notify();
+                                })),
+                        ),
                 ),
-            )
-            .into_any_element();
+            ),
+        };
     }
     let range = &snapshot.overview_range;
     let all_models = aggregate_model_usage(&range.models);
@@ -891,60 +946,57 @@ fn overview_page(
         );
 
     let overview_subtitle = overview_live_subtitle(snapshot, Utc::now());
-    v_flex()
-        .w_full()
-        .child(workspace_header(
+    WorkspacePage {
+        header: workspace_header(
             t!("nav.overview").to_string(),
             Some(overview_subtitle),
             Some(overview_period_filter(view, p, cx).into_any_element()),
             p,
-        ))
-        .child(
-            v_flex()
-                .w_full()
-                .gap_3p5()
-                .px_6()
-                .pt_4()
-                .pb_5()
-                .child(stats)
-                .child(
-                    div()
-                        .flex()
-                        // Both columns share one height so the trend chart and model
-                        // ranking align flush at the bottom without leaving a gap.
-                        .items_stretch()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap_3p5()
-                                .child(hero)
-                                .child(trend_card),
-                        )
-                        .child(
-                            div()
-                                .w(px(356.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_col()
-                                .gap_3p5()
-                                .child(heatmap(view, p, cx))
-                                .child(model_ranking),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_stretch()
-                        .gap_4()
-                        .child(limits_snapshot_card(view, p, cx))
-                        .child(top_projects_card(snapshot, view, p, cx)),
-                ),
-        )
-        .into_any_element()
+        ),
+        body: v_flex()
+            .w_full()
+            .gap_3p5()
+            .px_6()
+            .pt_4()
+            .pb_5()
+            .child(stats)
+            .child(
+                div()
+                    .flex()
+                    // Both columns share one height so the trend chart and model
+                    // ranking align flush at the bottom without leaving a gap.
+                    .items_stretch()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_3p5()
+                            .child(hero)
+                            .child(trend_card),
+                    )
+                    .child(
+                        div()
+                            .w(px(356.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap_3p5()
+                            .child(heatmap(view, p, cx))
+                            .child(model_ranking),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_stretch()
+                    .gap_4()
+                    .child(limits_snapshot_card(view, p, cx))
+                    .child(top_projects_card(snapshot, view, p, cx)),
+            ),
+    }
 }
 
 fn overview_live_subtitle(snapshot: &UiSnapshot, now: chrono::DateTime<Utc>) -> String {
@@ -1728,7 +1780,7 @@ fn share_card(
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct DetailModelUsage {
+pub(crate) struct DetailModelUsage {
     model: String,
     providers: Vec<Provider>,
     total_tokens: u64,
@@ -2368,8 +2420,9 @@ pub(crate) fn workspace_header(
     subtitle: Option<String>,
     trailing: Option<AnyElement>,
     p: Palette,
-) -> impl IntoElement {
+) -> gpui::Div {
     h_flex()
+        .debug_selector(|| "workspace-header".into())
         .w_full()
         .flex_shrink_0()
         .items_center()
@@ -2377,7 +2430,7 @@ pub(crate) fn workspace_header(
         .gap_4()
         .px_6()
         .py_3p5()
-        .rounded_t(px(13.0))
+        .rounded_t(px(WORKSPACE_RADIUS - 1.0))
         .border_b_1()
         .border_color(p.border.opacity(0.75))
         .bg(if p.is_dark {
@@ -2563,8 +2616,9 @@ fn provider_row(provider: &ProviderUsage, view: &LLMeterView, p: Palette) -> imp
         )
 }
 
-fn project_row(project: &ProjectUsage, view: &LLMeterView, p: Palette) -> impl IntoElement {
+fn project_row(project: &ProjectUsage, view: &LLMeterView, p: Palette) -> gpui::Div {
     div()
+        .debug_selector(|| format!("project-row-{}", project.project_name))
         .flex()
         .items_center()
         .justify_between()
@@ -2601,7 +2655,7 @@ fn visible_model_usage(models: &[ModelUsage]) -> impl Iterator<Item = &ModelUsag
     models.iter().filter(|model| model.total_tokens > 0)
 }
 
-fn model_row(model: &DetailModelUsage, view: &LLMeterView, p: Palette) -> impl IntoElement {
+fn model_row(model: &DetailModelUsage, view: &LLMeterView, p: Palette) -> gpui::Div {
     let icon = match model.providers.as_slice() {
         [provider] => provider_logo(*provider, 24.0),
         _ => div()
@@ -2623,6 +2677,7 @@ fn model_row(model: &DetailModelUsage, view: &LLMeterView, p: Palette) -> impl I
         .join(" · ");
 
     div()
+        .debug_selector(|| format!("model-row-{}", model.model))
         .flex()
         .items_center()
         .justify_between()

@@ -3708,6 +3708,7 @@ dependencies = [
  "anyhow",
  "block2 0.6.2",
  "chrono",
+ "futures-channel",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
