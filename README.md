@@ -191,12 +191,31 @@ keeping application code unoptimized with debug information. Without these
 per-package overrides, repeated layout during scrolling is noticeably slow.
 The first development build after changing them recompiles the UI runtime.
 
-An opt-in overview scrolling performance guard exercises 60 scroll steps at
-980×640, including event dispatch and layout/paint. Run it on an idle machine;
-it measures CPU work, not native GPU presentation or trackpad frame pacing:
+The opt-in scrolling tests exercise 60 scroll steps at 980×640, including
+event dispatch and layout/paint. The second test covers 1,000 projects, 1,000
+models, and 10,000 sessions, then runs eight session search edits. Run them
+on an idle machine; they measure CPU work, not native GPU presentation or
+trackpad frame pacing:
 
 ~~~sh
 cargo test -p llmeter-app overview_scroll_frame_budget -- --ignored --nocapture
+cargo test -p llmeter-app page_scroll_frame_budget -- --ignored --nocapture
+~~~
+
+To measure storage refreshes, run the opt-in release benchmark on an idle
+machine. It imports 100,000 synthetic Codex turns into a temporary SQLite
+database, then appends one turn and advances the clock by one minute for each
+of nine samples. It reports the initial import and cold dashboard separately
+from the median post-sync dashboard, sync plus dashboard, warm menu bar panel,
+30-day range, and session queries (all sessions and a provider + seven-day
+filter, both including provider choices). A second test replays 10,000
+unchanged records with one new event per sample, then measures a 40,000-session
+history that exceeds the aggregate cache budget. It includes a provider with
+just one matching session, a 30-day range, all sessions, repricing and clearing.
+Timings exclude UI rendering and network calls.
+
+~~~sh
+TZ=UTC cargo test --locked --release -p llmeter-collector --test dashboard_refresh -- --ignored --test-threads=1 --nocapture
 ~~~
 
 Run the verification suite:
