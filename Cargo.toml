@@ -7,10 +7,9 @@ members = [
     "crates/llmeter-app",
 ]
 
-# GPUI's layout, platform renderer (gpui-pre-apple/macos/wgpu), and component
-# loops are too expensive at opt-level 0 for interactive scrolling. Keep
-# workspace crates debuggable while optimizing third-party dependencies used by
-# `cargo run` and the inherited test profile.
+# GPUI's layout, platform renderer, and component loops are too expensive at
+# opt-level 0 for interactive scrolling. Keep workspace crates debuggable while
+# optimizing third-party dependencies for `cargo run` and the test profile.
 [profile.dev.package."*"]
 opt-level = 2
 
@@ -32,17 +31,15 @@ chrono = { version = "0.4", features = ["serde"] }
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 dirs = "7"
 futures-channel = "0.3"
-# GPUI is published as the `gpui-pre-*` crates; gpui-component pins the exact
-# snapshot it was built against, so keep the same exact requirement here and
-# upgrade all GPUI crates together with gpui-component. Disabling the platform
-# crate's default features only drops the web-only `multithreaded` feature.
-gpui = { package = "gpui-pre", version = "=0.3.14" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = [
+# Match gpui-component's exact GPUI version and upgrade both crates together.
+gpui = "=0.3.0"
+# The default `multithreaded` feature only applies to the web backend.
+gpui_platform = { version = "=0.3.0", default-features = false, features = [
     "font-kit",
     "runtime_shaders",
 ] }
-gpui-component = "0.11.0"
-gpui-kit-assets = "0.11.0"
+gpui-component = "1.0.0"
+gpui-kit-assets = "1.0.0"
 jiff = "1"
 notify = "9"
 rusqlite = { version = "0.43", features = ["bundled"] }

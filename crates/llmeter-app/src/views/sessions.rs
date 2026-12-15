@@ -860,7 +860,7 @@ fn transcript_images(
                     .on_click(move |_, _, cx| {
                         let images = gallery.clone();
                         let bounds = Bounds::centered(None, size(px(1000.0), px(760.0)), cx);
-                        if let Err(error) = cx.open_window(
+                        let opening = cx.open_window(
                             WindowOptions {
                                 window_bounds: Some(WindowBounds::Fullscreen(bounds)),
                                 ..Default::default()
@@ -876,9 +876,13 @@ fn transcript_images(
                                     }
                                 })
                             },
-                        ) {
-                            tracing::warn!(%error, "could not open image preview");
-                        }
+                        );
+                        cx.spawn(async move |_| {
+                            if let Err(error) = opening.await {
+                                tracing::warn!(%error, "could not open image preview");
+                            }
+                        })
+                        .detach();
                     })
                     .debug_selector(move || format!("transcript-image-{index}-{image_index}"))
                     .w(px(112.0))

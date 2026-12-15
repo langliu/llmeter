@@ -65,20 +65,16 @@ pub(crate) fn handle_menu_command(command: MenuCommand, cx: &mut App) {
     });
 }
 
-/// Closes the panel (when open) and shows the main window on `page`. Called
-/// from the panel's own controls, which defer it until the click handler is
-/// done with the window.
-pub(crate) fn open_dashboard(page: Option<DashboardPage>, _window: &mut Window, cx: &mut App) {
+/// Closes the calling panel and shows the main window on `page`.
+pub(crate) fn open_dashboard(page: Option<DashboardPage>, window: &mut Window, cx: &mut App) {
     let Some(shell) = cx
         .try_global::<AppShellGlobal>()
         .map(|shell| shell.0.clone())
     else {
         return;
     };
-    shell.update(cx, |shell, cx| {
-        shell.close_panel(cx);
-        shell.open_window(page, cx);
-    });
+    window.remove_window();
+    shell.update(cx, |shell, cx| shell.open_window(page, cx));
 }
 
 /// Reloads the panel's usage data (after a refresh click).
@@ -102,6 +98,9 @@ pub struct AppShell {
     menu_bar: MenuBar,
     menu_bar_enabled: bool,
     content: StatusLine,
+    opening_dashboard: Option<DashboardPage>,
+    // While GPUI creates the panel, clicks change whether it should stay open.
+    pending_panel_visible: Option<bool>,
     panel: Option<WindowHandle<MenuBarPanel>>,
     panel_cache: Option<PanelData>,
     panel_load_seq: u64,
@@ -163,6 +162,8 @@ impl AppShell {
                 menu_bar,
                 menu_bar_enabled,
                 content: StatusLine::default(),
+                opening_dashboard: None,
+                pending_panel_visible: None,
                 panel: None,
                 panel_cache: None,
                 panel_load_seq: 0,
@@ -214,8 +215,7 @@ impl AppShell {
     /// Shows the existing window (navigating it to `page`) or builds a fresh
     /// one; the view is window-bound so it cannot be reused across windows.
     pub(crate) fn open_window(&mut self, page: Option<DashboardPage>, cx: &mut Context<Self>) {
-        let collector = self.collector.clone();
-        let limits = self.limits.clone();
+        let shell = cx.entity();
         cx.defer(move |cx| {
             for handle in cx.windows() {
                 let found = handle
@@ -235,23 +235,43 @@ impl AppShell {
                     return;
                 }
             }
-            let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
-            match cx.open_window(window_options(bounds), |window, cx| {
-                window.set_window_title("LLMeter");
-                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                let view = cx.new(|cx| LLMeterView::new(collector, limits, window, cx));
-                if let Some(page) = page {
-                    view.update(cx, |view, cx| view.navigate(page, cx));
-                }
-                cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
-            }) {
-                Ok(handle) => {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    cx.activate(true);
-                }
-                Err(error) => tracing::warn!(%error, "could not open dashboard window"),
-            }
+            shell.update(cx, |shell, cx| shell.create_dashboard(page, cx));
         });
+    }
+
+    fn create_dashboard(&mut self, page: Option<DashboardPage>, cx: &mut Context<Self>) {
+        // A pending window is not in cx.windows() yet. Keep the latest explicit destination.
+        if let Some(target) = &mut self.opening_dashboard {
+            *target = page.unwrap_or(*target);
+            return;
+        }
+        self.opening_dashboard = Some(page.unwrap_or_default());
+        let shell = cx.entity();
+        let collector = self.collector.clone();
+        let limits = self.limits.clone();
+        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+        let opening = cx.open_window(window_options(bounds), move |window, cx| {
+            window.set_window_title("LLMeter");
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            let view = cx.new(|cx| LLMeterView::new(collector, limits, window, cx));
+            if let Some(page) = shell.update(cx, |shell, _| shell.opening_dashboard.take()) {
+                view.update(cx, |view, cx| view.navigate(page, cx));
+            }
+            cx.new(|cx| Root::new(view, window, cx).bg(cx.theme().background))
+        });
+        cx.spawn(async move |this, cx| match opening.await {
+            Ok(handle) => {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |shell, _| shell.opening_dashboard = None);
+                tracing::warn!(%error, "could not open dashboard window");
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn set_menu_bar_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -269,6 +289,10 @@ impl AppShell {
 
     /// Shows the panel under the status item, or closes it when it is open.
     pub(crate) fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some(visible) = &mut self.pending_panel_visible {
+            *visible = !*visible;
+            return;
+        }
         if self.panel.take().is_some_and(|handle| {
             handle
                 .update(cx, |_, window, _| window.remove_window())
@@ -277,12 +301,6 @@ impl AppShell {
             return;
         }
         self.open_panel(cx);
-    }
-
-    fn close_panel(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.panel.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
     }
 
     fn open_panel(&mut self, cx: &mut Context<Self>) {
@@ -311,8 +329,9 @@ impl AppShell {
                 size: size(px(PANEL_WIDTH), px(height)),
             })),
             titlebar: None,
-            focus: true,
-            show: true,
+            // A second click can cancel the open before the window is ready.
+            focus: false,
+            show: false,
             kind: WindowKind::PopUp,
             display_id: Some(anchor.display),
             window_background: WindowBackgroundAppearance::Transparent,
@@ -332,27 +351,33 @@ impl AppShell {
             llmeter_collector::hooks::data_dir().join("cache"),
         );
         let cached = self.cached_panel_data();
-        let handle = cx.open_window(options, move |window, cx| {
+        self.pending_panel_visible = Some(true);
+        let opening = cx.open_window(options, move |window, cx| {
             crate::menu_bar::configure_panel_window(window);
-            cx.new(|cx| {
-                MenuBarPanel::new(
-                    limits.clone(),
-                    cached.clone(),
-                    arrow_x,
-                    currency,
-                    rates,
-                    window,
-                    cx,
-                )
-            })
+            cx.new(|cx| MenuBarPanel::new(limits, cached, arrow_x, currency, rates, window, cx))
         });
-        match handle {
-            Ok(handle) => {
-                self.panel = Some(handle);
-                self.load_panel_data(cx);
-            }
-            Err(error) => tracing::warn!("menu bar: panel window failed: {error}"),
-        }
+        cx.spawn(async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update(cx, |shell, cx| {
+                let visible = shell.pending_panel_visible.take() == Some(true);
+                match result {
+                    Ok(handle) if !visible => {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                    Ok(handle) => {
+                        if handle
+                            .update(cx, |_, window, _| window.activate_window())
+                            .is_ok()
+                        {
+                            shell.panel = Some(handle);
+                            shell.load_panel_data(cx);
+                        }
+                    }
+                    Err(error) => tracing::warn!("menu bar: panel window failed: {error}"),
+                }
+            });
+        })
+        .detach();
     }
 
     fn cached_panel_data(&self) -> Option<PanelData> {
@@ -556,8 +581,13 @@ mod tests {
         cx.update(|cx| AppShell::init(cx, collector, None));
         cx.update(|cx| {
             AppShell::reopen(cx);
+            let shell = cx.global::<AppShellGlobal>().0.clone();
+            shell.update(cx, |shell, cx| {
+                shell.open_window(Some(DashboardPage::Settings), cx)
+            });
             AppShell::reopen(cx);
         });
+        cx.run_until_parked();
         let first = cx.update(|cx| {
             assert_eq!(cx.windows().len(), 1);
             cx.windows()[0]
@@ -572,6 +602,8 @@ mod tests {
             first
                 .update(cx, |_, window, cx| {
                     dashboard_view(window, cx).unwrap().update(cx, |view, cx| {
+                        assert_eq!(view.active_page, DashboardPage::Settings);
+                        view.navigate(DashboardPage::Overview, cx);
                         view.reload_snapshot(None);
                         cache
                             .borrow_mut()
@@ -589,6 +621,7 @@ mod tests {
             cache
         });
         cx.update(AppShell::reopen);
+        cx.run_until_parked();
         let second = cx.update(|cx| {
             assert_eq!(cx.windows().len(), 1);
             let window = cx.windows()[0];
@@ -617,6 +650,7 @@ mod tests {
                 .unwrap();
         });
         cx.update(AppShell::reopen);
+        cx.run_until_parked();
         cx.update(|cx| {
             cx.windows()[0]
                 .update(cx, |_, window, cx| {
@@ -659,6 +693,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn toggling_twice_while_opening_leaves_no_panel(cx: &mut TestAppContext) {
+        let collector = Collector::new(Database::open_in_memory().unwrap());
+        cx.update(gpui_component::init);
+        cx.update(|cx| AppShell::init(cx, collector, None));
+        cx.update(|cx| {
+            handle_menu_command(MenuCommand::TogglePanel, cx);
+            handle_menu_command(MenuCommand::TogglePanel, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        assert!(cx.update(|cx| cx.active_window().is_none()));
+    }
+
+    #[gpui::test]
+    fn opening_dashboard_from_panel_closes_panel_and_reuses_window(cx: &mut TestAppContext) {
+        let collector = Collector::new(Database::open_in_memory().unwrap());
+        cx.update(gpui_component::init);
+        cx.update(|cx| AppShell::init(cx, collector, None));
+        cx.update(AppShell::reopen);
+        cx.run_until_parked();
+        let dashboard = cx.windows()[0];
+        cx.update(|cx| handle_menu_command(MenuCommand::TogglePanel, cx));
+        cx.run_until_parked();
+        let panel = cx.update(|cx| cx.global::<AppShellGlobal>().0.read(cx).panel.unwrap());
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(panel.into()));
+        panel
+            .update(cx, |_, window, cx| open_dashboard(None, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), [dashboard]);
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(dashboard));
+    }
+
+    #[gpui::test]
     fn reopening_panel_seeds_from_same_day_cache_without_loading_flash(cx: &mut TestAppContext) {
         let collector = Collector::new(Database::open_in_memory().unwrap());
         cx.update(gpui_component::init);
@@ -671,9 +739,17 @@ mod tests {
         cached.loaded_at = Utc::now();
         shell.update(cx, |shell, _| shell.panel_cache = Some(cached));
 
-        // Opening the panel immediately renders cached data with no loading state.
-        shell.update(cx, |shell, cx| shell.toggle_panel(cx));
-        let handle = shell.read_with(cx, |shell, _| shell.panel.expect("open panel"));
+        // Stop after window creation, before the background refresh replaces the first frame.
+        let open_panel = |cx: &mut TestAppContext| {
+            shell.update(cx, |shell, cx| shell.toggle_panel(cx));
+            loop {
+                if let Some(handle) = shell.read_with(cx, |shell, _| shell.panel) {
+                    return handle;
+                }
+                assert!(cx.executor().tick(), "panel did not open");
+            }
+        };
+        let handle = open_panel(cx);
         cx.update(|cx| {
             handle
                 .update(cx, |panel, _, _| {
@@ -703,8 +779,7 @@ mod tests {
         yesterday.loaded_at = Utc::now() - chrono::Duration::days(1);
         shell.update(cx, |shell, _| shell.panel_cache = Some(yesterday));
 
-        shell.update(cx, |shell, cx| shell.toggle_panel(cx));
-        let reopened = shell.read_with(cx, |shell, _| shell.panel.expect("reopened panel"));
+        let reopened = open_panel(cx);
         cx.update(|cx| {
             reopened
                 .update(cx, |panel, _, _| {

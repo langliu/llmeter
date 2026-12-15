@@ -460,7 +460,6 @@ mod platform {
             ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
             ns_window.setHasShadow(true);
             ns_window.setFrame_display(frame, true);
-            ns_window.makeKeyAndOrderFront(None);
         }
     }
 
