@@ -42,7 +42,7 @@ gpui-component = "1.0.0"
 gpui-kit-assets = "1.0.0"
 jiff = "1"
 notify = "9"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rust-i18n = "4"
 security-framework = "3"
 sys-locale = "0.3"
@@ -52,6 +52,6 @@ sha2 = "0.11"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-ureq = { version = "3", features = ["json"] }
-uuid = { version = "1", features = ["v4", "serde"] }
-zstd = "0.13"
+ureq = { version = "3.6", features = ["json"] }
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.14"
