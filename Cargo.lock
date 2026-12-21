@@ -3523,7 +3523,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llmeter-app"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -3549,7 +3549,7 @@ dependencies = [
 
 [[package]]
 name = "llmeter-collector"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3575,7 +3575,7 @@ dependencies = [
 
 [[package]]
 name = "llmeter-core"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "chrono",
  "serde",
@@ -3584,7 +3584,7 @@ dependencies = [
 
 [[package]]
 name = "llmeter-storage"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "chrono",
  "llmeter-core",
